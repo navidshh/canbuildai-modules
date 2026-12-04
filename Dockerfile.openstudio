@@ -18,9 +18,9 @@ RUN apt-get update \
 
 WORKDIR /opt/openstudio-agent
 
-COPY OpenStudio-Module/requirements.txt ./requirements.txt
+COPY OpenStudio-Module/requirements.txt OpenStudio-Module/constraints.txt ./
 RUN python -m pip install --upgrade pip setuptools wheel \
-    && python -m pip install -r requirements.txt
+    && python -m pip install -r requirements.txt -c constraints.txt
 
 COPY OpenStudio-Module/app ./app
 

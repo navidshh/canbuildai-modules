@@ -31,9 +31,6 @@ def check_model(model: OS.Model) -> dict:
 
 def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None = None) -> dict:
     """period: annual (needs EPW) | design_days (sizing periods only, fast)."""
-    exe = config.ENERGYPLUS_EXE
-    if not exe or not Path(exe).exists():
-        return {"ok": False, "error": "EnergyPlus not found; set OSM_ENERGYPLUS_EXE"}
     if epw is None and model.weatherFile().is_initialized() and model.weatherFile().get().path().is_initialized():
         epw = Path(str(model.weatherFile().get().path().get()))
     # Kiva foundations need the EPW even for design-day runs
@@ -41,6 +38,9 @@ def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None
         why = "Annual simulation" if period == "annual" else "Kiva ground heat transfer (basement/slab)"
         return {"ok": False, "error": f"{why} needs a weather file; attach one with search_weather + set_weather "
                                       "or upload an EPW"}
+    exe = config.ENERGYPLUS_EXE
+    if not exe or not Path(exe).exists():
+        return {"ok": False, "error": "EnergyPlus not found; set OSM_ENERGYPLUS_EXE"}
     m = model.clone(True).to_Model()
     sc = m.getSimulationControl()
     sc.setRunSimulationforSizingPeriods(period == "design_days")
