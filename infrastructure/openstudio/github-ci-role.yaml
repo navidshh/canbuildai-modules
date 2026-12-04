@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   GitHub Actions OIDC role for the OpenStudio agent module. Lets the
   deploy-openstudio workflow push images to ECR and roll the openstudio-dev
-  stack to a new ImageTag. Nothing else.
+  stack to a new ImageTag (CloudFormation does the work via its own service role).
 
 Parameters:
   GitHubRepo:
@@ -69,37 +69,61 @@ Resources:
                   - cloudformation:DescribeStackEvents
                   - cloudformation:GetTemplate
                 Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
-              # CloudFormation acts with the caller's permissions; an ImageTag
-              # change replaces the task definition and updates the service.
-              - Sid: EcsRoll
-                Effect: Allow
-                Action:
-                  - ecs:RegisterTaskDefinition
-                  - ecs:DeregisterTaskDefinition
-                  - ecs:DescribeTaskDefinition
-                  - ecs:DescribeServices
-                  - ecs:UpdateService
-                  - ecs:TagResource
-                Resource: "*"
-              # Validation of the AWS::EC2::VPC::Id / Subnet::Id stack parameters
-              - Sid: ParamValidation
-                Effect: Allow
-                Action:
-                  - ec2:DescribeVpcs
-                  - ec2:DescribeSubnets
-                  - ec2:DescribeSecurityGroups
-                Resource: "*"
-              - Sid: PassTaskRoles
+              - Sid: PassCfnRole
                 Effect: Allow
                 Action: iam:PassRole
+                Resource: !GetAtt CfnExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+
+  # CloudFormation service role for the app stack, so stack updates (and
+  # rollbacks) never depend on what the CI role itself may call.
+  CfnExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AppStackName}-cfn-execution"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess"
+      Policies:
+        - PolicyName: app-stack-roles
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:PassRole
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
                 Resource:
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-TaskExecutionRole-*"
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppStackName}-TaskRole-*"
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: ecs-tasks.amazonaws.com
-
 Outputs:
   RoleArn:
     Description: Put this in the GitHub secret OSM_AWS_ROLE_ARN
     Value: !GetAtt DeployRole.Arn
+  CfnExecutionRoleArn:
+    Description: Passed to cloudformation update-stack --role-arn
+    Value: !GetAtt CfnExecutionRole.Arn

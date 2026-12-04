@@ -103,7 +103,9 @@ jobs:
                 elif . == "DesiredCount" then {ParameterKey: ., ParameterValue: "1"}
                 else {ParameterKey: ., UsePreviousValue: true} end)')
 
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
           aws cloudformation update-stack --stack-name "$STACK_NAME" \
+            --role-arn "arn:aws:iam::${ACCOUNT}:role/${STACK_NAME}-cfn-execution" \
             --use-previous-template --parameters "$PARAMS" \
             --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM
 
