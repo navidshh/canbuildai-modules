@@ -120,6 +120,9 @@ if (-not $SkipBuild) {
         Set-Content (Join-Path $dockerCfg 'config.json') -Encoding ascii
     $env:DOCKER_CONFIG = $dockerCfg
 
+    if ($cfg.CaBundleS3) {
+        Invoke-Native aws @('s3', 'cp', $cfg.CaBundleS3, (Join-Path $repoRoot 'OpenStudio-Module\certs\nrcan-ca-certificates.crt')) -Quiet | Out-Null
+    }
     docker build --platform linux/amd64 -f (Join-Path $repoRoot 'Dockerfile.openstudio') -t "${repoUri}:$ImageTag" $repoRoot
     if ($LASTEXITCODE -ne 0) { throw 'docker build failed' }
     docker push "${repoUri}:$ImageTag"

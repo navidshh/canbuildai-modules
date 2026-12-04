@@ -22,6 +22,7 @@ env:
   AWS_REGION: ca-central-1
   STACK_NAME: openstudio-dev
   ECR_REPOSITORY: openstudio-agent
+  CA_BUNDLE_S3: s3://openstudio-config-765017559068/certs/nrcan-ca-certificates.crt
 
 jobs:
   test:
@@ -67,6 +68,9 @@ jobs:
             TAG="${TAG#openstudio-v}"
           fi
           echo "value=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch landing-zone CA bundle (egress TLS inspection)
+        run: aws s3 cp "$CA_BUNDLE_S3" OpenStudio-Module/certs/nrcan-ca-certificates.crt
 
       - name: Log in to Amazon ECR
         id: ecr

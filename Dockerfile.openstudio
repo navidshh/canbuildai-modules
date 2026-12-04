@@ -6,7 +6,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     OSM_ENERGYPLUS_EXE=/opt/energyplus/energyplus \
-    OSM_RUNTIME_DIR=/opt/openstudio-agent/runtime
+    OSM_RUNTIME_DIR=/opt/openstudio-agent/runtime \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    AWS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
 # EnergyPlus 25.2 matches openstudio==3.11.0 (OSM -> IDF translation version).
 RUN apt-get update \
@@ -15,6 +18,14 @@ RUN apt-get update \
     && curl -fsSL "$EPLUS_URL" | tar -xz -C /opt/energyplus --strip-components=1 \
     && rm -rf /opt/energyplus/ExampleFiles /opt/energyplus/WeatherData /opt/energyplus/Documentation \
     && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
+# The landing-zone egress firewall re-signs TLS, so its CA must be trusted. CI and deploy.ps1 put the
+# bundle in OpenStudio-Module/certs/ (not committed); without it the image only trusts public CAs.
+COPY OpenStudio-Module/certs/ /tmp/extra-ca/
+RUN for f in /tmp/extra-ca/*.crt; do \
+        if [ -f "$f" ]; then echo >> /etc/ssl/certs/ca-certificates.crt; cat "$f" >> /etc/ssl/certs/ca-certificates.crt; fi; \
+    done; \
+    rm -rf /tmp/extra-ca
 
 WORKDIR /opt/openstudio-agent
 
