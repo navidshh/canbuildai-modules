@@ -81,6 +81,14 @@ Resources:
                   - ecs:UpdateService
                   - ecs:TagResource
                 Resource: "*"
+              # Validation of the AWS::EC2::VPC::Id / Subnet::Id stack parameters
+              - Sid: ParamValidation
+                Effect: Allow
+                Action:
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                Resource: "*"
               - Sid: PassTaskRoles
                 Effect: Allow
                 Action: iam:PassRole
