@@ -1,0 +1,221 @@
+"""Offline tests (no Bedrock, no network). EnergyPlus tests run only when OSM_ENERGYPLUS_EXE / energyplus is found.
+
+Run:  .venv\\Scripts\\python.exe -m unittest discover -s tests -v
+"""
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+_TMP = tempfile.mkdtemp(prefix="osm_agent_test_")
+os.environ.update({"OSM_RUNTIME_DIR": _TMP, "OSM_WEATHER_AUTO_DOWNLOAD": "0", "OSM_ROUTER_MODE": "heuristic",
+                   "COGNITO_USER_POOL_ID": ""})
+
+from app import config  # noqa: E402
+from app.agent import router  # noqa: E402
+from app.agent.bedrock_agent import OsmAgent  # noqa: E402
+from app.converter.h2k_parser import H2KParseError, parse_h2k  # noqa: E402
+from app.converter.pipeline import create_from_h2k  # noqa: E402
+from app.osm_tools import project_store as store  # noqa: E402
+from app.osm_tools import tools as T  # noqa: E402
+
+CORPUS = Path(__file__).resolve().parents[2] / "HOT2000-Module" / "representatives"
+SAMPLE = CORPUS / "1A1HD00029.h2k"
+TEST_EPW = Path(os.getenv("OSM_TEST_EPW", "__none__"))
+
+
+class FakeBedrock:
+    """Scripted Converse responses; records requests."""
+
+    def __init__(self, script):
+        self.script, self.requests = list(script), []
+
+    def converse(self, **req):
+        self.requests.append(req)
+        return self.script.pop(0)
+
+
+def tool_use(name, args, tid="t1"):
+    return {"output": {"message": {"role": "assistant", "content": [{"toolUse": {"toolUseId": tid, "name": name,
+                                                                                 "input": args}}]}},
+            "stopReason": "tool_use", "usage": {"inputTokens": 100, "outputTokens": 10}}
+
+
+def text(t):
+    return {"output": {"message": {"role": "assistant", "content": [{"text": t}]}}, "stopReason": "end_turn",
+            "usage": {"inputTokens": 50, "outputTokens": 5, "cacheReadInputTokens": 40}}
+
+
+def new_project():
+    return create_from_h2k("alice", SAMPLE.name, SAMPLE.read_bytes())["project_id"]
+
+
+@unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")
+class ConverterTests(unittest.TestCase):
+    def test_parse_sample(self):
+        spec = parse_h2k(SAMPLE)
+        self.assertGreater(spec.hfa_above, 50)
+        self.assertTrue(spec.walls and spec.openings and spec.foundations)
+        self.assertIn("space_heating_gj", spec.hot2000_results)
+
+    def test_parse_rejects_garbage(self):
+        with self.assertRaises(H2KParseError):
+            parse_h2k(b"not xml")
+
+    def test_corpus_sample_builds_and_translates(self):
+        for f in sorted(CORPUS.glob("*.h2k"))[::120]:
+            with self.subTest(f.name):
+                res = create_from_h2k("bob", f.name, f.read_bytes())
+                self.assertEqual(res["check"]["translation_errors"], 0, res["check"]["errors"])
+
+
+@unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")
+class ToolTests(unittest.TestCase):
+    def setUp(self):
+        self.pid = new_project()
+
+    def test_edit_creates_version_and_undo_restores(self):
+        r = T.call("set_thermostat", self.pid, heating_c=20, setback_c=16)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["version"], 2)
+        diff = T.call("diff_versions", self.pid, version_a=1)
+        self.assertTrue(any("Heating 20C" in a for a in diff["added"]))
+        self.assertTrue(T.call("undo", self.pid)["ok"])
+        self.assertEqual(T.call("diff_versions", self.pid, version_a=1).get("added"), [])
+
+    def test_hvac_swap_and_errors_are_returned(self):
+        r = T.call("replace_hvac", self.pid, system="mini_split", params={"capacity_kw": 6})
+        self.assertTrue(r["ok"], r)
+        self.assertIn("Mini-split", json.dumps(T.call("get_hvac", self.pid)))
+        self.assertFalse(T.call("replace_hvac", self.pid, system="nuclear")["ok"])
+        self.assertFalse(T.call("get_object", self.pid, name="does not exist")["ok"])
+        self.assertEqual(store.current_version(self.pid), 2)  # failed edits save nothing
+
+    def test_owner_isolation(self):
+        with self.assertRaises(store.ProjectError):
+            store.check_owner(self.pid, "mallory")
+
+    def test_simulation_without_weather_is_a_clear_error(self):
+        r = T.call("run_simulation", self.pid, period="design_days")
+        self.assertFalse(r["ok"])
+        self.assertIn("weather file", r["error"])
+
+    @unittest.skipUnless(config.ENERGYPLUS_EXE and TEST_EPW.is_file(), "set OSM_ENERGYPLUS_EXE and OSM_TEST_EPW")
+    def test_design_day_simulation(self):
+        ddy = TEST_EPW.with_suffix(".ddy")
+        pid = create_from_h2k("alice", SAMPLE.name, SAMPLE.read_bytes(), TEST_EPW.read_bytes(),
+                              ddy.read_bytes() if ddy.exists() else None)["project_id"]
+        r = T.call("run_simulation", pid, period="design_days")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["severe"], 0)
+        self.assertGreater(sum(r["design_loads"]["heating_w"].values()), 1000)
+
+
+class RouterTests(unittest.TestCase):
+    def test_heuristic(self):
+        self.assertEqual(router.heuristic("What is the wall RSI?"), "query")
+        self.assertEqual(router.heuristic("Change the heating setpoint to 20C"), "edit")
+        self.assertEqual(router.heuristic("Compare a heat pump retrofit with better windows"), "complex")
+
+
+class AllowListTests(unittest.TestCase):
+    def test_groups_and_emails(self):
+        from unittest import mock
+
+        from fastapi import HTTPException
+
+        from app import auth
+        with mock.patch.object(config, "ALLOWED_GROUPS", {"openstudio-users"}), \
+                mock.patch.object(config, "ALLOWED_EMAILS", {"me@example.com"}):
+            auth._authorize({"cognito:groups": ["openstudio-users"]})
+            auth._authorize({"email": "Me@Example.com"})
+            with self.assertRaises(HTTPException) as ctx:
+                auth._authorize({"cognito:groups": ["other"], "email": "x@example.com"})
+            self.assertEqual(ctx.exception.status_code, 403)
+        auth._authorize({})  # no allow-list configured -> open to the pool
+
+
+@unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")
+class AgentTests(unittest.IsolatedAsyncioTestCase):
+    async def _run(self, agent, pid, msg, tier=None):
+        return [ev async for ev in agent.chat(pid, msg, owner="alice", tier=tier)]
+
+    async def test_edit_turn_through_mcp(self):
+        pid = new_project()
+        fake = FakeBedrock([tool_use("set_infiltration", {"ach50": 3.0}), text("ACH50 set to 3.0 (v2).")])
+        events = await self._run(OsmAgent(fake), pid, "Set airtightness to 3 ACH50")
+        kinds = [e["type"] for e in events]
+        self.assertEqual(kinds[0], "route")
+        self.assertEqual(events[0]["model"], config.MODEL_MAIN)
+        self.assertIn("tool_result", kinds)
+        self.assertTrue(next(e for e in events if e["type"] == "tool_result")["ok"])
+        self.assertEqual(events[-1], {"type": "done", "version": 2, "changed": True})
+        req = fake.requests[0]
+        names = [t["toolSpec"]["name"] for t in req["toolConfig"]["tools"] if "toolSpec" in t]
+        self.assertIn("replace_hvac", names)
+        self.assertNotIn("project_id", json.dumps(req["toolConfig"]))  # id is injected, never exposed
+        self.assertIn("cachePoint", req["system"][-1])
+        self.assertEqual(len(store.read_json(pid, "chat.json")), 2)
+
+    async def test_query_tier_is_read_only_and_can_escalate(self):
+        pid = new_project()
+        fake = FakeBedrock([tool_use("escalate", {"reason": "needs edit"}),
+                            tool_use("set_hrv", {"flow_ls": 30}, "t2"), text("HRV added.")])
+        events = await self._run(OsmAgent(fake), pid, "how is the ventilation?")
+        first = [t["toolSpec"]["name"] for t in fake.requests[0]["toolConfig"]["tools"] if "toolSpec" in t]
+        self.assertNotIn("set_hrv", first)
+        self.assertIn("escalate", first)
+        self.assertEqual(fake.requests[0]["modelId"], config.MODEL_FAST)
+        self.assertEqual(fake.requests[1]["modelId"], config.MODEL_MAIN)
+        self.assertTrue(events[-1]["changed"])
+
+
+@unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")
+class ApiTests(unittest.TestCase):
+    def test_upload_chat_download(self):
+        from fastapi.testclient import TestClient
+        from app import main
+        main.agent = OsmAgent(FakeBedrock([text("The house has 3 zones.")]))
+        with TestClient(main.app) as c:
+            self.assertEqual(c.get("/health").status_code, 200)
+            init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+            r = c.post("http://localhost/mcp", json=init, headers={"Accept": "application/json, text/event-stream"},
+                       follow_redirects=False)
+            self.assertEqual(r.status_code, 200, r.text)  # no 307 to /mcp/ (breaks behind API Gateway)
+            r = c.post("/api/osm/projects", files={"h2k": (SAMPLE.name, SAMPLE.read_bytes())})
+            self.assertEqual(r.status_code, 200, r.text)
+            pid = r.json()["project_id"]
+            self.assertEqual(c.post("/api/osm/projects", files={"h2k": ("x.h2k", b"junk")}).status_code, 422)
+            r = c.post(f"/api/osm/projects/{pid}/chat", json={"message": "How many zones?"})
+            events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events[-1]["type"], "done")
+            r = c.post(f"/api/osm/projects/{pid}/tools/set_infiltration", json={"ach50": 2})
+            self.assertEqual(r.json()["version"], 2)
+            self.assertEqual(c.post(f"/api/osm/projects/{pid}/tools/get_object", json={"name": "nope"}).status_code, 400)
+            r = c.get(f"/api/osm/projects/{pid}/download")
+            self.assertTrue(r.content.startswith(b"\nOS:Version") or b"OS:Version" in r.content[:200])
+            self.assertEqual(c.get("/api/osm/projects/ffffffffffff").status_code, 404)
+
+            # A slow model call must not leave the SSE connection silent (proxies drop idle streams).
+            # Same client: the MCP session manager lifespan can only run once per process.
+            class SlowBedrock(FakeBedrock):
+                def converse(self, **req):
+                    time.sleep(0.6)
+                    return super().converse(**req)
+
+            main.agent = OsmAgent(SlowBedrock([text("Done.")]))
+            old, config.SSE_HEARTBEAT_S = config.SSE_HEARTBEAT_S, 0.2
+            try:
+                r = c.post(f"/api/osm/projects/{pid}/chat", json={"message": "How many zones?", "tier": "query"})
+            finally:
+                config.SSE_HEARTBEAT_S = old
+            self.assertIn(": ping", r.text)
+            events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events[-1]["type"], "done")
+
+
+if __name__ == "__main__":
+    unittest.main()

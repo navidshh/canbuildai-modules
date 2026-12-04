@@ -1,0 +1,500 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  OpenStudio agent (H2K -> OSM converter + Bedrock chat + MCP) on ECS Fargate in the Bedrock account.
+  API Gateway REST API (streaming) -> VPC link v2 -> internal ALB -> Fargate, EFS for project storage. Deploy with deploy.ps1.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  AlbSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two private subnets in different AZs for the internal ALB and the API Gateway VPC link.
+  TaskSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Exactly two subnets (different AZs) for the Fargate tasks and EFS mount targets. Need egress (NAT/TGW) to Bedrock, ECR and climate.onebuilding.org.
+  AssignPublicIp:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+  StageName:
+    Type: String
+    Default: dev
+  IntegrationTimeoutMs:
+    Type: Number
+    Default: 29000
+    Description: Time to first byte from the ALB. Streamed responses may then run up to 15 min (5 min idle).
+  ImageTag:
+    Type: String
+    Default: latest
+  DesiredCount:
+    Type: Number
+    Default: 0
+    AllowedValues: [0, 1]
+  CognitoRegion:
+    Type: String
+    Default: ca-central-1
+    Description: Region of the platform's Cognito user pool (may be in the other AWS account; only the public JWKS is used).
+  CognitoUserPoolId:
+    Type: String
+    Default: ''
+    Description: Same pool as the platform frontend (empty disables auth - dev only)
+  CognitoAppClientId:
+    Type: String
+    Default: ''
+  AllowedGroups:
+    Type: String
+    Default: openstudio-users
+    Description: Comma-separated Cognito groups allowed to use the module (empty + empty AllowedEmails = whole pool).
+  AllowedEmails:
+    Type: String
+    Default: ''
+    Description: Comma-separated emails always allowed (bootstrap / break-glass).
+  BedrockRegion:
+    Type: String
+    Default: ca-central-1
+  ModelFast:
+    Type: String
+    Default: global.anthropic.claude-haiku-4-5-20251001-v1:0
+  ModelMain:
+    Type: String
+    Default: ca.anthropic.claude-sonnet-5-5
+  ModelComplex:
+    Type: String
+    Default: global.anthropic.claude-opus-5-5
+  CorsOrigins:
+    Type: String
+    Default: https://main.d2hvpyy9rpvb37.amplifyapp.com
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: openstudio-agent
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      ImageTagMutability: MUTABLE
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Keep the 10 most recent images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: openstudio-dev-cluster
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/openstudio-dev-service
+      RetentionInDays: 30
+
+  VpcLinkSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API Gateway VPC link ENIs for the OpenStudio API
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: openstudio-dev-vpclink-sg
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow the API Gateway VPC link to reach the OpenStudio ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref VpcLinkSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: openstudio-dev-alb-sg
+
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow the OpenStudio ALB to reach Fargate tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: openstudio-dev-service-sg
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow OpenStudio tasks to mount EFS
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref ServiceSecurityGroup
+      Tags:
+        - Key: Name
+          Value: openstudio-dev-efs-sg
+
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      FileSystemTags:
+        - Key: Name
+          Value: openstudio-dev-runtime
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [0, !Ref TaskSubnetIds]
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId: !Select [1, !Ref TaskSubnetIds]
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  AccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref FileSystem
+      PosixUser:
+        Uid: '10001'
+        Gid: '10001'
+      RootDirectory:
+        Path: /openstudio-runtime
+        CreationInfo:
+          OwnerUid: '10001'
+          OwnerGid: '10001'
+          Permissions: '0755'
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: openstudio-dev-alb
+      Scheme: internal
+      Type: application
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets: !Ref AlbSubnetIds
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: '300'
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: openstudio-dev-target
+      VpcId: !Ref VpcId
+      Port: 8000
+      Protocol: HTTP
+      TargetType: ip
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthCheckProtocol: HTTP
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: bedrock-invoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - arn:aws:bedrock:*::foundation-model/anthropic.*
+                  - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
+                  - arn:aws:bedrock:::foundation-model/anthropic.*
+        - PolicyName: efs-client
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                Resource: !GetAtt FileSystem.Arn
+                Condition:
+                  StringEquals:
+                    elasticfilesystem:AccessPointArn: !GetAtt AccessPoint.Arn
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: openstudio-dev-task
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '2048'
+      Memory: '4096'
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      Volumes:
+        - Name: runtime
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref FileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig:
+              AccessPointId: !Ref AccessPoint
+              IAM: ENABLED
+      ContainerDefinitions:
+        - Name: app
+          Image: !Sub '${Repository.RepositoryUri}:${ImageTag}'
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+              Protocol: tcp
+          MountPoints:
+            - SourceVolume: runtime
+              ContainerPath: /opt/openstudio-agent/runtime
+              ReadOnly: false
+          Environment:
+            - Name: OSM_RUNTIME_DIR
+              Value: /opt/openstudio-agent/runtime
+            - Name: COGNITO_REGION
+              Value: !Ref CognitoRegion
+            - Name: COGNITO_USER_POOL_ID
+              Value: !Ref CognitoUserPoolId
+            - Name: COGNITO_APP_CLIENT_ID
+              Value: !Ref CognitoAppClientId
+            - Name: OSM_ALLOWED_GROUPS
+              Value: !Ref AllowedGroups
+            - Name: OSM_ALLOWED_EMAILS
+              Value: !Ref AllowedEmails
+            - Name: OSM_BEDROCK_REGION
+              Value: !Ref BedrockRegion
+            - Name: OSM_MODEL_ROUTER
+              Value: !Ref ModelFast
+            - Name: OSM_MODEL_FAST
+              Value: !Ref ModelFast
+            - Name: OSM_MODEL_MAIN
+              Value: !Ref ModelMain
+            - Name: OSM_MODEL_COMPLEX
+              Value: !Ref ModelComplex
+            - Name: OSM_CORS_ORIGINS
+              Value: !Ref CorsOrigins
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)" || exit 1
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - Listener
+      - MountTargetA
+      - MountTargetB
+    Properties:
+      ServiceName: openstudio-dev-service
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      HealthCheckGracePeriodSeconds: 180
+      DeploymentConfiguration:
+        # Single task + shared EFS: stop the old task before starting the new one.
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          SecurityGroups:
+            - !Ref ServiceSecurityGroup
+          Subnets: !Ref TaskSubnetIds
+      LoadBalancers:
+        - ContainerName: app
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+
+  # --- Public front door: REST API -> VPC link v2 -> internal ALB, responses streamed (SSE up to 15 min) ---
+  VpcLink:
+    Type: AWS::ApiGatewayV2::VpcLink
+    Properties:
+      Name: openstudio-dev-vpc-link
+      SubnetIds: !Ref AlbSubnetIds
+      SecurityGroupIds:
+        - !Ref VpcLinkSecurityGroup
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: openstudio-dev-api
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      # Pass every body through untouched (multipart H2K uploads, OSM/ZIP downloads).
+      BinaryMediaTypes: ['*/*']
+      DisableExecuteApiEndpoint: false
+
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: '{proxy+}'
+
+  RootMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !GetAtt RestApi.RootResourceId
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        ConnectionType: VPC_LINK
+        ConnectionId: !Ref VpcLink
+        IntegrationTarget: !Ref LoadBalancer
+        Uri: !Sub http://${LoadBalancer.DNSName}/
+        ResponseTransferMode: STREAM
+        TimeoutInMillis: !Ref IntegrationTimeoutMs
+
+  ProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.proxy: true
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        ConnectionType: VPC_LINK
+        ConnectionId: !Ref VpcLink
+        IntegrationTarget: !Ref LoadBalancer
+        Uri: !Sub http://${LoadBalancer.DNSName}/{proxy}
+        RequestParameters:
+          integration.request.path.proxy: method.request.path.proxy
+        ResponseTransferMode: STREAM
+        TimeoutInMillis: !Ref IntegrationTimeoutMs
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - RootMethod
+      - ProxyMethod
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: !Sub image ${ImageTag}
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      MethodSettings:
+        - ResourcePath: /*
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 50
+          ThrottlingRateLimit: 20
+
+Outputs:
+  ApiEndpoint:
+    Description: Set OSM_API in frontend/osm-assistant.js to this value
+    Value: !Sub https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}
+  RestApiId:
+    Value: !Ref RestApi
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  TaskFamily:
+    Value: openstudio-dev-task
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  FileSystemId:
+    Value: !Ref FileSystem

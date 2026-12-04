@@ -1,0 +1,125 @@
+name: Build and Deploy OpenStudio Agent Module
+
+# Runs in the NEW AWS account (Bedrock access), not the one the other modules
+# use. The OIDC role comes from infrastructure/openstudio/github-ci-role.yaml.
+#   secret OSM_AWS_ROLE_ARN = arn:aws:iam::765017559068:role/openstudio-dev-github-actions
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v1.0.1)"
+        required: true
+  push:
+    tags:
+      - 'openstudio-v*.*.*'
+
+concurrency:
+  group: deploy-openstudio
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ca-central-1
+  STACK_NAME: openstudio-dev
+  ECR_REPOSITORY: openstudio-agent
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Unit tests (offline; no Bedrock, no EnergyPlus)
+        working-directory: OpenStudio-Module
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests -t . -v
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.OSM_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Determine image tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.version }}"
+          else
+            TAG="${{ github.ref_name }}"
+            TAG="${TAG#openstudio-v}"
+          fi
+          echo "value=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push OpenStudio agent image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.openstudio
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.value }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          cache-from: type=gha,scope=openstudio
+          cache-to: type=gha,mode=max,scope=openstudio
+
+      # CloudFormation owns the task definition, so roll by changing only the
+      # ImageTag parameter; everything else keeps its previous value.
+      - name: Roll the stack to the new image
+        env:
+          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+        shell: bash
+        run: |
+          PARAMS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query 'Stacks[0].Parameters[].ParameterKey' --output json \
+            | jq -c --arg TAG "$IMAGE_TAG" 'map(if . == "ImageTag"
+                then {ParameterKey: ., ParameterValue: $TAG}
+                elif . == "DesiredCount" then {ParameterKey: ., ParameterValue: "1"}
+                else {ParameterKey: ., UsePreviousValue: true} end)')
+
+          aws cloudformation update-stack --stack-name "$STACK_NAME" \
+            --use-previous-template --parameters "$PARAMS" \
+            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM
+
+          if ! aws cloudformation wait stack-update-complete --stack-name "$STACK_NAME"; then
+            aws cloudformation describe-stack-events --stack-name "$STACK_NAME" --max-items 15 \
+              --query 'StackEvents[].[LogicalResourceId,ResourceStatus,ResourceStatusReason]' --output table
+            exit 1
+          fi
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          API=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue" --output text)
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS "$API/health"; then echo; echo "Healthy: $API"; exit 0; fi
+            sleep 10
+          done
+          echo "Health check failed: $API/health"; exit 1
