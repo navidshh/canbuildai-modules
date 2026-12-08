@@ -336,15 +336,23 @@ class Massing:
         x0, x1, y0, y1 = self.xs[i0], self.xs[i1], self.ys[j0], self.ys[j1]
         return [(x0, y0, z), (x1, y0, z), (x1, y1, z), (x0, y1, z)]
 
-    def _kiva(self, lv: Level, space):
-        if lv.name not in self.kiva:
+    def _kiva(self, lv: Level, idx: int = 0):
+        # EnergyPlus allows one floor per Foundation:Kiva, so an L-shaped slab (two floor rectangles) gets two.
+        key = (lv.name, idx)
+        if key not in self.kiva:
             k = OS.FoundationKiva(self.m)
-            k.setName(f"{lv.name} foundation (Kiva)")
+            k.setName(f"{lv.name} foundation {idx + 1} (Kiva)" if idx else f"{lv.name} foundation (Kiva)")
             k.setWallHeightAboveGrade(0.0)
             k.setWallDepthBelowSlab(0.2)
-            self.kiva[lv.name] = k
-            self.kiva_floors[lv.name] = []
-        return self.kiva[lv.name]
+            self.kiva[key] = k
+        return self.kiva[key]
+
+    def _floor_index(self, name: str, cell) -> int:
+        i, j = cell
+        for n, (_, (i0, i1, j0, j1)) in enumerate(self.kiva_floors.get(name, [])):
+            if i0 <= i < i1 and j0 <= j < j1:
+                return n
+        return 0
 
     def _ground(self, s, kiva):
         s.setAdjacentFoundation(kiva)
@@ -412,8 +420,9 @@ class Massing:
                 elif key[0] == "ground":
                     cat = "fnd_floor" if lv.role in FOUNDATION_ROLES else "garage_slab" if lv.role == "garage" else "slab"
                     s = self._surf(pts, sp, (0, 0, -1), "Floor", f"{lv.name} floor {n + 1}", cat, lv.conditioned)
-                    self._ground(s, self._kiva(lv, sp))
-                    self.kiva_floors[lv.name].append((s, (i0, i1, j0, j1)))
+                    floors_lv = self.kiva_floors.setdefault(lv.name, [])
+                    self._ground(s, self._kiva(lv, len(floors_lv)))
+                    floors_lv.append((s, (i0, i1, j0, j1)))
                 else:
                     cat = "exposed_floor" if lv.conditioned else "garage_floor"
                     s = self._surf(pts, sp, (0, 0, -1), "Floor", f"{lv.name} exposed floor {n + 1}", cat, lv.conditioned)
@@ -490,6 +499,21 @@ class Massing:
             sign = 1 if side == "neg" else -1
             normal = (sign, 0) if axis == "x" else (0, sign)
             lv = self.lv[name]
+            fidx = {}
+            if cat == "fnd_wall_below" and partner is None and not self._on_party(axis, c):
+                # split below-grade walls where the floor rectangle (and so the Kiva foundation) changes
+                cell = (lambda t: (li - 1, t) if side == "neg" else (li, t)) if axis == "x" else \
+                       (lambda t: (t, li - 1) if side == "neg" else (t, li))
+                pieces = []
+                for a, b in runs:
+                    start = a
+                    for t in range(a, b):
+                        fidx[t] = self._floor_index(name, cell(t))
+                        if t > a and fidx[t] != fidx[t - 1]:
+                            pieces.append((start, t))
+                            start = t
+                    pieces.append((start, b))
+                runs = pieces
             for a, b in runs:
                 u0, u1 = along[a], along[b]
                 p, q = ((c, u0), (c, u1)) if axis == "x" else ((u0, c), (u1, c))
@@ -506,7 +530,7 @@ class Massing:
                 elif cat == "party_wall":
                     s.setOutsideBoundaryCondition("Adiabatic")
                 elif cat == "fnd_wall_below":
-                    self._ground(s, self._kiva(lv, self.res.spaces[name]))
+                    self._ground(s, self._kiva(lv, fidx.get(a, 0)))
                 else:
                     s.setOutsideBoundaryCondition("Outdoors")
                     if cat in ("ext_wall", "fnd_wall_above", "garage_wall"):
@@ -588,9 +612,16 @@ class Massing:
         for name, floors in self.kiva_floors.items():
             lv = self.lv[name]
             z_probe = lv.z0 + 0.1
-            total = 0.0
-            per = []
-            for s, (i0, i1, j0, j1) in floors:
+            exposed = 1.0
+            f = lv.foundation
+            level_walls = sum(self._kiva_wall_length(self._kiva(lv, n)) for n in range(len(floors)))
+            if lv.role == "main" or lv.role == "garage":
+                slab = next((x for x in self.spec.foundations if x.kind == "slab"), None)
+                if slab and slab.perimeter > 0 and lv.role == "main":
+                    exposed = min(1.0, slab.exposed_perimeter / slab.perimeter)
+            elif f is not None and level_walls <= 0.01 and f.perimeter > 0:
+                exposed = min(1.0, f.exposed_perimeter / f.perimeter)
+            for n, (s, (i0, i1, j0, j1)) in enumerate(floors):
                 e = 0.0
                 for i in range(i0, i1):
                     for j in range(j0, j1):
@@ -603,22 +634,15 @@ class Massing:
                                 continue
                             if not (0 <= ni < self.nx and 0 <= nj < self.ny) or self._covering((ni, nj), z_probe, z_probe) is None:
                                 e += length
-                per.append(e)
-                total += e
-            walls = sum(math.dist(*_plan_ends(s)) for s in self.m.getSurfaces()
-                        if s.surfaceType() == "Wall" and s.adjacentFoundation().is_initialized()
-                        and s.adjacentFoundation().get().handle() == self.kiva[name].handle())
-            scale = walls / total if total > 0 and walls > total else 1.0
-            exposed = 1.0
-            f = lv.foundation
-            if lv.role == "main" or lv.role == "garage":
-                slab = next((x for x in self.spec.foundations if x.kind == "slab"), None)
-                if slab and slab.perimeter > 0 and lv.role == "main":
-                    exposed = min(1.0, slab.exposed_perimeter / slab.perimeter)
-            elif f is not None and walls <= 0.01 and f.perimeter > 0:
-                exposed = min(1.0, f.exposed_perimeter / f.perimeter)
-            for (s, _), e in zip(floors, per):
-                s.createSurfacePropertyExposedFoundationPerimeter("TotalExposedPerimeter", max(e * scale * exposed, 0.1))
+                # Kiva requires the walls on a foundation to be no longer than its exposed perimeter
+                walls = self._kiva_wall_length(self._kiva(lv, n))
+                e = max(e * exposed, walls)
+                s.createSurfacePropertyExposedFoundationPerimeter("TotalExposedPerimeter", max(e, 0.1))
+
+    def _kiva_wall_length(self, kiva) -> float:
+        return sum(math.dist(*_plan_ends(s)) for s in self.m.getSurfaces()
+                   if s.surfaceType() == "Wall" and s.adjacentFoundation().is_initialized()
+                   and s.adjacentFoundation().get().handle() == kiva.handle())
 
 
 def _plan_ends(s: OS.Surface):
