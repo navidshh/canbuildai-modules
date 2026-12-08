@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import contextlib
+import shutil
 from pathlib import Path
 
 import openstudio
@@ -538,7 +539,53 @@ def run_simulation(project_id: str, period: str = "annual") -> dict:
     res["version"] = store.current_version(project_id)
     res["run"] = rd.name
     store.save_json(project_id, "last_run.json", res)
-    return res
+    for old in sorted((p for p in rd.parent.iterdir() if p.is_dir()), key=lambda p: p.name)[:-3]:
+        shutil.rmtree(old, ignore_errors=True)
+    return {k: v for k, v in res.items() if k != "monthly_kwh"} | ({"monthly": "see the Results dashboard"} if "monthly_kwh" in res else {})
+
+
+@tool(edit=True)
+def regenerate_geometry(project_id: str, instructions: str) -> dict:
+    """Redesign the 3D massing (plan shape, storeys, roofs, garage, window placement) with the geometry agent,
+    following `instructions` (e.g. "make it an L-shape with the garage on the left", "use a hip roof"), and
+    rebuild the whole model from the H2K file. Slow (1-3 min). Earlier chat edits (HVAC, schedules,
+    envelope...) are NOT carried over - tell the user and re-apply them afterwards if needed."""
+    from ..converter.pipeline import regenerate_geometry as regen
+    return regen(project_id, instructions)
+
+
+@tool()
+def get_geometry_spec(project_id: str) -> dict:
+    """The GeometrySpec (levels/blocks/roofs) the current model was built from, plus how well it matches H2K."""
+    g = store.read_json(project_id, "geometry.json")
+    if not g:
+        return {"ok": False, "error": "this project was built without a stored GeometrySpec"}
+    return {"spec": {k: v for k, v in g["spec"].items() if not k.startswith("_")},
+            "source": (g.get("agent") or {}).get("source"), "fit": (g.get("agent") or {}).get("metrics")}
+
+
+def geometry_json(model) -> dict:
+    """Surfaces and sub-surfaces (building coordinates, metres) for the browser 3D viewer."""
+    def pts(planar, tr):
+        return [[_r(p.x(), 3), _r(p.y(), 3), _r(p.z(), 3)] for p in (tr * planar.vertices())]
+    out, subs = [], []
+    for s in model.getSurfaces():
+        sp = _opt(s.space())
+        tr = sp.transformation() if sp else openstudio.Transformation()
+        zone = _opt(sp.thermalZone()) if sp else None
+        cond = bool(zone and _feature(zone, "osm_agent_conditioned", "bool"))
+        out.append({"name": s.nameString(), "type": s.surfaceType(), "bc": s.outsideBoundaryCondition(),
+                    "space": sp.nameString() if sp else "", "category": _feature(s, "osm_agent_category") or "",
+                    "conditioned": cond, "construction": _opt(s.construction()).nameString() if _opt(s.construction()) else "",
+                    "vertices": pts(s, tr)})
+        for ss in s.subSurfaces():
+            subs.append({"name": ss.nameString(), "type": ss.subSurfaceType(), "surface": s.nameString(),
+                         "vertices": pts(ss, tr)})
+    for sh in model.getShadingSurfaces():
+        g = _opt(sh.shadingSurfaceGroup())
+        tr = g.transformation() if g else openstudio.Transformation()
+        subs.append({"name": sh.nameString(), "type": "Shading", "surface": "", "vertices": pts(sh, tr)})
+    return {"north_axis_deg": _r(model.getBuilding().northAxis(), 1), "surfaces": out, "subsurfaces": subs}
 
 
 @tool()

@@ -39,6 +39,10 @@ AGENT_MAX_TOKENS = int(os.getenv("OSM_AGENT_MAX_TOKENS", "2048"))
 AGENT_TEMPERATURE = float(os.environ["OSM_AGENT_TEMPERATURE"]) if os.getenv("OSM_AGENT_TEMPERATURE") else None
 AGENT_HISTORY_TURNS = int(os.getenv("OSM_AGENT_HISTORY_TURNS", "6"))
 TOOL_RESULT_MAX_CHARS = int(os.getenv("OSM_TOOL_RESULT_MAX_CHARS", "6000"))
+# H2K upload: an LLM (MODEL_COMPLEX) infers the real plan shape / roofs / garage; off = equivalent rectangle.
+GEOMETRY_AGENT = _bool("OSM_GEOMETRY_AGENT", True)
+GEOMETRY_AGENT_MAX_TURNS = int(os.getenv("OSM_GEOMETRY_AGENT_MAX_TURNS", "8"))
+BUILD_STALE_S = int(os.getenv("OSM_BUILD_STALE_S", "1200"))  # a "building" project older than this is failed
 # Optional: let the agent talk to a remote MCP server instead of the in-process one.
 MCP_SERVER_URL = os.getenv("OSM_MCP_SERVER_URL", "")
 

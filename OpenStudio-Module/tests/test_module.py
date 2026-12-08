@@ -19,6 +19,7 @@ from app.agent.bedrock_agent import OsmAgent  # noqa: E402
 from app.converter.h2k_parser import H2KParseError, parse_h2k  # noqa: E402
 from app.converter.pipeline import create_from_h2k  # noqa: E402
 from app.osm_tools import project_store as store  # noqa: E402
+from app.osm_tools import report as R  # noqa: E402
 from app.osm_tools import tools as T  # noqa: E402
 
 CORPUS = Path(__file__).resolve().parents[2] / "HOT2000-Module" / "representatives"
@@ -96,6 +97,16 @@ class ToolTests(unittest.TestCase):
     def test_owner_isolation(self):
         with self.assertRaises(store.ProjectError):
             store.check_owner(self.pid, "mallory")
+
+    def test_dashboard_before_simulation(self):
+        d = R.dashboard(self.pid)
+        self.assertIsNone(d["results"])
+        self.assertGreater(d["building"]["conditioned_floor_m2"], 50)
+        self.assertTrue(any(s["role"] == "Space heating" for s in d["systems"]), d["systems"])
+        self.assertTrue(d["envelope"]["components"])
+        with self.assertRaises(store.ProjectError):
+            R.hourly(self.pid)
+        self.assertIn("<html", R.report_html(self.pid).lower())
 
     def test_simulation_without_weather_is_a_clear_error(self):
         r = T.call("run_simulation", self.pid, period="design_days")
@@ -178,6 +189,7 @@ class ApiTests(unittest.TestCase):
         from fastapi.testclient import TestClient
         from app import main
         main.agent = OsmAgent(FakeBedrock([text("The house has 3 zones.")]))
+        config.GEOMETRY_AGENT = False  # no Bedrock in tests: rule-based massing
         with TestClient(main.app) as c:
             self.assertEqual(c.get("/health").status_code, 200)
             init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -188,7 +200,17 @@ class ApiTests(unittest.TestCase):
             r = c.post("/api/osm/projects", files={"h2k": (SAMPLE.name, SAMPLE.read_bytes())})
             self.assertEqual(r.status_code, 200, r.text)
             pid = r.json()["project_id"]
+            self.assertEqual(r.json()["status"], "building")
             self.assertEqual(c.post("/api/osm/projects", files={"h2k": ("x.h2k", b"junk")}).status_code, 422)
+            for _ in range(240):  # background build
+                meta = c.get(f"/api/osm/projects/{pid}").json()["meta"]
+                if meta["status"] != "building":
+                    break
+                time.sleep(0.25)
+            self.assertEqual(meta["status"], "ready", meta)
+            g = c.get(f"/api/osm/projects/{pid}/geometry").json()
+            self.assertTrue(g["surfaces"] and g["subsurfaces"])
+            self.assertTrue(all(len(s["vertices"]) >= 3 for s in g["surfaces"]))
             r = c.post(f"/api/osm/projects/{pid}/chat", json={"message": "How many zones?"})
             events = [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
             self.assertEqual(events[-1]["type"], "done")

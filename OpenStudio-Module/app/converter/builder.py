@@ -22,6 +22,7 @@ import openstudio
 from ..osm_tools import envelope as env
 from ..osm_tools import hvac as hv
 from ..osm_tools import schedules as sch
+from . import massing
 from .h2k_parser import BuildingSpec, Foundation, Opening
 from .weather import WeatherFiles, attach_weather, fallback_design_days
 
@@ -196,6 +197,27 @@ class _Builder:
         OS.matchSurfaces(OS.SpaceVector(list(self.spaces.values())))
         self._orientation()
         self._openings()
+
+    def geometry_massing(self, geom: dict):
+        """Agent/LLM (or box_spec) GeometrySpec path: real plan shape, roofs, attic and garage."""
+        res, met = massing.build(self.model, self.spec, geom, self._ua_rsi)
+        self.spaces, self.zones, self.roles = res.spaces, res.zones, res.roles
+        storeys = [n for n, r in self.roles.items() if r == "main" or r.startswith("storey")]
+        if not storeys:
+            raise massing.GeometryError("GeometrySpec has no main/storey level")
+        self.n = max(1, min(3, len(storeys)))
+        self.north_axis = res.north_axis
+        self.model.getBuilding().setNorthAxis(res.north_axis)
+        self.compass = {fac: (az + res.north_axis) % 360 for fac, (_, az) in FACADES.items()}
+        self.rep.notes += res.notes
+        self.rep.warnings += res.warnings
+        self.rep.geometry = {"source": geom.get("_source", "geometry spec"), "rationale": geom.get("rationale", ""),
+                             "north_axis_deg": res.north_axis, "facade_azimuths": self.compass,
+                             "levels": [{"name": lv.name, "role": lv.role, "z0": round(lv.z0, 2), "height": round(lv.height, 2),
+                                         "blocks": len(lv.blocks), "conditioned": lv.conditioned} for lv in res.levels],
+                             "roofs": [f"{r.type} {r.space} over {r.level}" for r in massing.parse(geom, self.spec)[1]],
+                             "fit": {k: v for k, v in met.items() if isinstance(v, dict) and "diff_pct" in v},
+                             "max_abs_diff_pct": met.get("max_abs_diff_pct")}
 
     def _ua_rsi(self, ua, h2k_area, model_area, default, label):
         if ua <= 0 or model_area <= 0:
@@ -551,6 +573,8 @@ class _Builder:
             msg = hv.boiler_baseboard(m, zones, h.heating_fuel, h.heating_kw, h.heating_eff)
             if h.cooling == "mini_split":
                 msg += "; " + hv.mini_split(m, zones, h.hp_heating_kw, h.hp_heating_cop or 3, h.cooling_cop, h.hp_cutoff_c, False)
+            elif h.cooling == "central_ac":
+                msg += "; " + hv.central_ac(m, zones, h.cooling_kw, h.cooling_cop or 3.0)
             elif h.cooling != "none":
                 self.rep.warnings.append(f"{h.cooling} with a boiler is not modelled in this draft")
         else:  # electric baseboards
@@ -563,7 +587,7 @@ class _Builder:
             else:
                 msg = hv.electric_baseboard(m, zones, h.heating_kw)
                 if h.cooling == "central_ac":
-                    self.rep.warnings.append("Central AC without a forced-air heating system is not modelled in this draft")
+                    msg += "; " + hv.central_ac(m, zones, h.cooling_kw, h.cooling_cop or 3.0)
         if h.cooling in ("gshp", "wshp"):
             self.rep.warnings.append(f"{h.cooling} approximated as an air-source unit with the H2K COPs")
         self.rep.notes.append("HVAC: " + msg)
@@ -667,9 +691,14 @@ class _Builder:
         b.additionalProperties().setFeature("osm_agent_ach50", float(s.ach50))
 
 
-def build_model(spec: BuildingSpec, weather: WeatherFiles | None = None) -> tuple[OS.Model, BuildReport]:
+def build_model(spec: BuildingSpec, weather: WeatherFiles | None = None,
+                geom: dict | None = None) -> tuple[OS.Model, BuildReport]:
+    """`geom` = GeometrySpec (see massing.py); None keeps the legacy equivalent-rectangle massing."""
     b = _Builder(spec)
-    b.geometry()
+    if geom is not None:
+        b.geometry_massing(geom)
+    else:
+        b.geometry()
     b.loads()
     b.systems()
     b.site(weather)

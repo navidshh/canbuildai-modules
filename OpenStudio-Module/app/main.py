@@ -3,20 +3,23 @@ from __future__ import annotations
 
 import contextlib
 import json
+import threading
+import time
 from pathlib import Path
 
 import anyio
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from . import config
 from .agent.bedrock_agent import OsmAgent
 from .auth import current_user
 from .converter.h2k_parser import H2KParseError
-from .converter.pipeline import create_from_h2k
+from .converter.pipeline import set_status, start_from_h2k
 from .osm_tools import project_store as store
+from .osm_tools import report as R
 from .osm_tools import tools as T
 
 mcp_http = None
@@ -75,6 +78,7 @@ class ChatIn(BaseModel):
 
 class SimIn(BaseModel):
     period: str = "annual"
+    wait: bool = False  # False: run in the background and poll GET .../simulate (API Gateway 29 s limit)
 
 
 class UndoIn(BaseModel):
@@ -86,6 +90,14 @@ def _project(pid: str, user: str) -> dict:
         return store.check_owner(pid, user)
     except store.ProjectError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+def _ready(pid: str, user: str) -> dict:
+    meta = _project(pid, user)
+    if not meta["versions"]:
+        raise HTTPException(409, "the model is still being converted" if meta.get("status") == "building"
+                            else f"the conversion failed: {meta.get('error', 'unknown error')}")
+    return meta
 
 
 async def _read(f: UploadFile | None) -> bytes | None:
@@ -120,7 +132,8 @@ async def create_project(h2k: UploadFile = File(...), epw: UploadFile | None = F
                          user: str = Depends(current_user)):
     data, epw_b, ddy_b = await _read(h2k), await _read(epw), await _read(ddy)
     try:
-        return await anyio.to_thread.run_sync(lambda: create_from_h2k(
+        # parse inline (422 on a bad file); geometry agent + build continue in the background (API Gateway 29 s limit)
+        return await anyio.to_thread.run_sync(lambda: start_from_h2k(
             user, name or h2k.filename or "house.h2k", data, epw_b, ddy_b))
     except H2KParseError as exc:
         raise HTTPException(422, f"Not a readable H2K file: {exc}") from exc
@@ -129,6 +142,11 @@ async def create_project(h2k: UploadFile = File(...), epw: UploadFile | None = F
 @app.get("/api/osm/projects/{pid}")
 def get_project(pid: str, user: str = Depends(current_user)):
     meta = _project(pid, user)
+    if meta.get("status") == "building" and time.time() - meta.get("updated", meta["created"]) > config.BUILD_STALE_S:
+        set_status(pid, "error", "Build timed out or the server restarted; upload the file again", error="stale build")
+        meta = store.load_meta(pid)
+    if not meta["versions"]:
+        return {"meta": meta, "report": {}, "summary": None, "last_run": None}
     return {"meta": meta, "report": store.read_json(pid, "report.json", {}),
             "summary": T.call("model_summary", pid), "last_run": store.read_json(pid, "last_run.json")}
 
@@ -149,7 +167,7 @@ def chat_history(pid: str, user: str = Depends(current_user)):
 @app.post("/api/osm/projects/{pid}/chat")
 async def chat(pid: str, body: ChatIn, user: str = Depends(current_user)):
     """Server-sent events: route, tool, tool_result, text, usage, done, error."""
-    _project(pid, user)
+    _ready(pid, user)
     if not body.message.strip():
         raise HTTPException(400, "empty message")
 
@@ -190,28 +208,102 @@ def list_tools(user: str = Depends(current_user)):
 @app.post("/api/osm/projects/{pid}/tools/{name}")
 async def call_tool(pid: str, name: str, args: dict | None = None, user: str = Depends(current_user)):
     """Direct tool call (UI buttons/forms) - no LLM tokens."""
-    _project(pid, user)
+    _ready(pid, user)
     if name == "run_python" and not config.ALLOW_PYTHON_TOOL:
         raise HTTPException(403, "disabled")
     return await anyio.to_thread.run_sync(lambda: _tool(name, pid, args or {}))
 
 
+def _sim_state(pid: str, **state) -> None:
+    with store._lock(pid):
+        meta = store.load_meta(pid)
+        meta["sim"] = state
+        store.save_meta(pid, meta)
+
+
 @app.post("/api/osm/projects/{pid}/simulate")
 async def simulate(pid: str, body: SimIn, user: str = Depends(current_user)):
-    _project(pid, user)
-    return await anyio.to_thread.run_sync(lambda: _tool("run_simulation", pid, {"period": body.period}))
+    meta = _ready(pid, user)
+    if body.wait:
+        return await anyio.to_thread.run_sync(lambda: _tool("run_simulation", pid, {"period": body.period}))
+    sim = meta.get("sim") or {}
+    if sim.get("status") == "running" and time.time() - sim.get("started", 0) < config.BUILD_STALE_S:
+        raise HTTPException(409, "a simulation is already running for this project")
+    _sim_state(pid, status="running", period=body.period, started=time.time())
+
+    def work():
+        try:
+            r = T.call("run_simulation", pid, {"period": body.period})
+            ok = isinstance(r, dict) and r.get("ok") is not False
+            _sim_state(pid, status="done" if ok else "error", period=body.period, finished=time.time(),
+                       error=None if ok else (r.get("error") or "; ".join(r.get("fatal") or []) or "EnergyPlus failed"))
+        except Exception as exc:  # noqa: BLE001 - surfaced through GET .../simulate
+            _sim_state(pid, status="error", period=body.period, finished=time.time(), error=f"{type(exc).__name__}: {exc}")
+
+    threading.Thread(target=work, name=f"sim-{pid}", daemon=True).start()
+    return {"status": "running", "period": body.period}
+
+
+@app.get("/api/osm/projects/{pid}/simulate")
+def simulate_status(pid: str, user: str = Depends(current_user)):
+    meta = _project(pid, user)
+    sim = meta.get("sim") or {"status": "idle"}
+    if sim.get("status") == "running" and time.time() - sim.get("started", 0) > config.BUILD_STALE_S:
+        sim = {**sim, "status": "error", "error": "simulation timed out or the server restarted"}
+    return {**sim, "elapsed_s": round(time.time() - sim["started"], 1) if sim.get("started") else None}
+
+
+def _report_call(fn, pid: str):
+    try:
+        return fn(pid)
+    except store.ProjectError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/osm/projects/{pid}/results")
+async def results(pid: str, user: str = Depends(current_user)):
+    """Dashboard: building, systems, envelope and (after an annual run) KPIs + monthly end uses."""
+    _ready(pid, user)
+    return await anyio.to_thread.run_sync(lambda: _report_call(R.dashboard, pid))
+
+
+@app.get("/api/osm/projects/{pid}/results/hourly")
+def results_hourly(pid: str, user: str = Depends(current_user)):
+    _ready(pid, user)
+    return _report_call(R.hourly, pid)
+
+
+@app.get("/api/osm/projects/{pid}/results/hourly.csv")
+def results_hourly_csv(pid: str, user: str = Depends(current_user)):
+    meta = _ready(pid, user)
+    stem = (meta.get("name") or pid).rsplit(".", 1)[0]
+    return Response(_report_call(R.hourly_csv, pid), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{stem}_hourly.csv"'})
+
+
+@app.get("/api/osm/projects/{pid}/results/eplustbl.htm")
+def results_tables(pid: str, user: str = Depends(current_user)):
+    meta = _ready(pid, user)
+    stem = (meta.get("name") or pid).rsplit(".", 1)[0]
+    return FileResponse(_report_call(R.tables_path, pid), filename=f"{stem}_energyplus_tables.htm", media_type="text/html")
+
+
+@app.get("/api/osm/projects/{pid}/report.html")
+async def report_html(pid: str, user: str = Depends(current_user)):
+    _ready(pid, user)
+    return HTMLResponse(await anyio.to_thread.run_sync(lambda: _report_call(R.report_html, pid)))
 
 
 @app.post("/api/osm/projects/{pid}/undo")
 def undo(pid: str, body: UndoIn, user: str = Depends(current_user)):
-    _project(pid, user)
+    _ready(pid, user)
     return _tool("undo", pid, {"to_version": body.to_version})
 
 
 @app.post("/api/osm/projects/{pid}/weather")
 async def upload_weather(pid: str, epw: UploadFile = File(...), ddy: UploadFile | None = File(None),
                          user: str = Depends(current_user)):
-    _project(pid, user)
+    _ready(pid, user)
     epw_b, ddy_b = await _read(epw), await _read(ddy)
 
     def work():
@@ -236,6 +328,16 @@ def download(pid: str, version: int | None = None, user: str = Depends(current_u
         raise HTTPException(404, f"version {n} not found")
     stem = (meta.get("name") or pid).rsplit(".", 1)[0]
     return FileResponse(path, filename=f"{stem}_v{n}.osm", media_type="application/octet-stream")
+
+
+@app.get("/api/osm/projects/{pid}/geometry")
+def geometry(pid: str, version: int | None = None, user: str = Depends(current_user)):
+    """Surfaces + sub-surfaces with world coordinates for the 3D viewer."""
+    _ready(pid, user)
+    try:
+        return T.geometry_json(store.load_model(pid, version))
+    except store.ProjectError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.get("/api/osm/projects/{pid}/weather.epw")

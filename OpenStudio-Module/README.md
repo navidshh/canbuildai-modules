@@ -34,8 +34,8 @@ flowchart LR
 
 | Path | Purpose |
 |---|---|
-| `app/converter/` | `h2k_parser` (H2K → spec), `weather` (CWEC2020 lookup/download), `builder` (spec → OSM), `pipeline` (`create_from_h2k`) |
-| `app/osm_tools/` | `tools` (tool registry), `schedules`, `envelope`, `hvac` (6 templates), `simulate` (EnergyPlus + results), `project_store` (versions, owners) |
+| `app/converter/` | `h2k_parser` (H2K → spec), `weather` (CWEC2020 lookup/download), `geometry_brief` + `geometry_agent` (LLM designs the footprint/massing from the H2K data), `massing` (footprint polygons, wings, garage, party walls, rule-based fallback), `builder` (spec → OSM), `pipeline` (`create_from_h2k`) |
+| `app/osm_tools/` | `tools` (tool registry), `schedules`, `envelope`, `hvac` (6 templates), `simulate` (EnergyPlus, hourly/monthly meters, results), `report` (dashboard JSON, hourly CSV, printable HTML report), `project_store` (versions, owners) |
 | `app/mcp_server.py` | FastMCP server: per-project bound (for the agent), unbound (HTTP/stdio) |
 | `app/agent/` | `bedrock_agent` (Converse tool loop), `router` (tiers), `prompts` |
 | `app/main.py` | REST API, SSE chat, `/mcp` mount |
@@ -70,6 +70,7 @@ Then serve `frontend/` on `http://localhost:8080` (for example `python -m http.s
 | `OSM_ALLOW_PYTHON_TOOL` | `0` | `run_python` escape hatch (trusted use only) |
 | `OSM_ALLOW_PATH_TOOLS` | `0` | local-path tools for stdio MCP (`create_project_from_h2k`, `export_osm`) |
 | `COGNITO_USER_POOL_ID` / `COGNITO_APP_CLIENT_ID` / `COGNITO_REGION` | empty | enable auth |
+| `OSM_GEOMETRY_AGENT` / `_MAX_TURNS` | `1` / `8` | LLM massing design on upload; `0` uses the rule-based rectangle |
 | `OSM_CORS_ORIGINS` | Amplify app + `localhost:8080` | comma separated |
 
 ## REST API
@@ -77,12 +78,17 @@ Then serve `frontend/` on `http://localhost:8080` (for example `python -m http.s
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | health check |
-| GET / POST | `/api/osm/projects` | list / create (multipart `h2k`, optional `epw`, `ddy`, `name`) |
+| GET / POST | `/api/osm/projects` | list / create (multipart `h2k`, optional `epw`, `ddy`, `name`); the build runs in the background (`meta.status`: `building` → `ready` / `error`) |
 | GET / DELETE | `/api/osm/projects/{id}` | metadata, conversion report, model summary, last run |
 | GET / POST | `/api/osm/projects/{id}/chat` | history / chat turn (`{message, tier?}`) streamed as SSE events `route, tool, tool_result, text, usage, done, error` |
 | GET | `/api/osm/tools` | tool catalogue |
 | POST | `/api/osm/projects/{id}/tools/{name}` | call a tool directly (JSON args, no LLM) |
-| POST | `/api/osm/projects/{id}/simulate` | `{period: "design_days" \| "annual"}` |
+| GET | `/api/osm/projects/{id}/geometry` | surfaces for the 3D viewer |
+| POST / GET | `/api/osm/projects/{id}/simulate` | start a run `{period: "design_days" \| "annual", wait?: false}` / poll its status |
+| GET | `/api/osm/projects/{id}/results` | dashboard: building facts, systems, envelope, KPIs, monthly end uses, loads, unmet hours |
+| GET | `/api/osm/projects/{id}/results/hourly` (`.csv`) | 8760 hourly fuel use, heating/cooling delivered, outdoor and zone temperatures |
+| GET | `/api/osm/projects/{id}/results/eplustbl.htm` | EnergyPlus tabular report |
+| GET | `/api/osm/projects/{id}/report.html` | printable results report (save as PDF from the browser) |
 | POST | `/api/osm/projects/{id}/undo` | `{to_version?}` |
 | POST | `/api/osm/projects/{id}/weather` | upload EPW/DDY |
 | GET | `/api/osm/projects/{id}/download?version=` | OSM file |
@@ -156,7 +162,7 @@ Endpoint: `https://hlge1fhvjf.execute-api.ca-central-1.amazonaws.com/dev`. It is
 
 ## Deployment notes / open items
 
-- **Simulation:** `/simulate` is synchronous (about 11 s for a typical house). It must start returning bytes within 29 s, so very large houses may need an async job.
+- **Simulation:** `/simulate` starts a background run and the client polls `GET /simulate` (an annual run takes about 15 s locally), so the 29 s API Gateway limit does not apply. `{"wait": true}` keeps the old synchronous behaviour for scripts. The last 3 runs are kept per project.
 - **Storage:** projects persist on EFS. The EFS file system is retained if the stack is deleted.
 - **Egress:** Bedrock, Cognito JWKS and climate.onebuilding.org are reached through the landing-zone Transit Gateway. Its firewall re-signs outbound TLS, so the image trusts the landing-zone CA bundle from `s3://openstudio-config-765017559068/certs/nrcan-ca-certificates.crt` (see `certs/README.md`). If the weather download is blocked, upload the EPW instead.
 - **Scaling:** projects are file-based on a shared EFS. Keep `DesiredCount` at 1 until per-project locking exists.

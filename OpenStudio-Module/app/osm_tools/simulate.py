@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import subprocess
@@ -13,6 +14,14 @@ import openstudio
 from .. import config
 
 OS = openstudio.model
+HOURLY_METERS = {"Electricity:Facility": "electricity_kwh", "NaturalGas:Facility": "natural_gas_kwh",
+                 "Propane:Facility": "propane_kwh", "FuelOilNo2:Facility": "fuel_oil_kwh",
+                 "Heating:EnergyTransfer": "heating_load_kwh", "Cooling:EnergyTransfer": "cooling_load_kwh"}
+END_USES = {"Heating": "Heating", "Cooling": "Cooling", "WaterSystems": "Water heating", "Fans": "Fans",
+            "Pumps": "Pumps", "InteriorLights": "Lighting", "ExteriorLights": "Exterior lighting",
+            "InteriorEquipment": "Appliances & plugs"}
+FUEL_METER = {"Electricity": "Electricity", "NaturalGas": "Natural gas", "Propane": "Propane", "FuelOilNo2": "Fuel oil"}
+J_PER_KWH = 3.6e6
 GJ_COLUMNS = ("Electricity", "Natural Gas", "Fuel Oil No 2", "Propane", "Other Fuel 1", "District Heating Water")
 
 
@@ -45,6 +54,8 @@ def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None
     sc = m.getSimulationControl()
     sc.setRunSimulationforSizingPeriods(period == "design_days")
     sc.setRunSimulationforWeatherFileRunPeriods(period == "annual")
+    if period == "annual":
+        _add_outputs(m)
     reports = m.getOutputTableSummaryReports()
     if "AllSummary" not in [str(r) for r in reports.summaryReports()]:
         reports.addSummaryReport("AllSummary")
@@ -69,7 +80,90 @@ def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None
     sql = run_dir / "eplusout.sql"
     if sql.exists():
         out.update(_sql_results(sql, period))
+        if period == "annual" and out["ok"]:
+            series = _series(sql)
+            (run_dir / "hourly.json").write_text(json.dumps(series["hourly"]), encoding="utf-8")
+            out["monthly_kwh"] = series["monthly"]
+            out["peaks"] = series["peaks"]
+            out["hourly_available"] = True
     return out
+
+
+def _model_fuels(m: OS.Model) -> set[str]:
+    fuels = {"Electricity"}
+    names = [c.fuelType() for c in m.getCoilHeatingGass()] + [b.fuelType() for b in m.getBoilerHotWaters()] + \
+            [w.heaterFuelType() for w in m.getWaterHeaterMixeds()]
+    for f in names:
+        f = str(f).replace(" ", "")
+        if f in ("NaturalGas", "Propane", "FuelOilNo2"):
+            fuels.add(f)
+        elif f == "FuelOil#2":
+            fuels.add("FuelOilNo2")
+    return fuels
+
+
+def _add_outputs(m: OS.Model) -> None:
+    """Hourly fuel/load meters, monthly end-use meters and hourly temperatures for the results dashboard."""
+    have_m = {(o.name(), o.reportingFrequency()) for o in m.getOutputMeters()}
+    fuels = _model_fuels(m)
+
+    def meter(name, freq):
+        if (name, freq) not in have_m:
+            om = OS.OutputMeter(m)
+            om.setName(name)
+            om.setReportingFrequency(freq)
+            have_m.add((name, freq))
+    for name in HOURLY_METERS:
+        fuel = name.split(":")[0]
+        if fuel in FUEL_METER and fuel not in fuels:
+            continue
+        meter(name, "Hourly")
+    for eu in END_USES:
+        for fuel in fuels:
+            if fuel == "Electricity" or eu in ("Heating", "WaterSystems"):
+                meter(f"{eu}:{fuel}", "Monthly")
+    have_v = {(v.variableName(), v.reportingFrequency()) for v in m.getOutputVariables()}
+    for var in ("Site Outdoor Air Drybulb Temperature", "Zone Mean Air Temperature"):
+        if (var, "Hourly") not in have_v:
+            OS.OutputVariable(var, m).setReportingFrequency("Hourly")
+
+
+def _series(sql: Path) -> dict:
+    hourly: dict[str, dict] = {}
+    monthly: dict[str, dict[str, list]] = {}
+    with sqlite3.connect(str(sql)) as con:
+        rows = con.execute(
+            "SELECT d.Name, d.KeyValue, d.ReportingFrequency, d.Units, t.Month, r.Value "
+            "FROM ReportData r JOIN ReportDataDictionary d ON r.ReportDataDictionaryIndex = d.ReportDataDictionaryIndex "
+            "JOIN Time t ON r.TimeIndex = t.TimeIndex "
+            "JOIN EnvironmentPeriods e ON t.EnvironmentPeriodIndex = e.EnvironmentPeriodIndex "
+            "WHERE e.EnvironmentType = 3 AND d.ReportingFrequency IN ('Hourly', 'Monthly') ORDER BY r.TimeIndex").fetchall()
+    for name, key, freq, units, month, val in rows:
+        if freq == "Hourly":
+            if name in HOURLY_METERS:
+                hourly.setdefault(HOURLY_METERS[name], {"units": "kWh", "values": []})["values"].append(round(val / J_PER_KWH, 3))
+            elif name == "Site Outdoor Air Drybulb Temperature":
+                hourly.setdefault("outdoor_c", {"units": "C", "values": []})["values"].append(round(val, 2))
+            elif name == "Zone Mean Air Temperature":
+                hourly.setdefault(f"zone_c:{key.title()}", {"units": "C", "values": []})["values"].append(round(val, 2))
+        elif freq == "Monthly" and ":" in name:
+            eu, fuel = name.split(":", 1)
+            if eu in END_USES and fuel in FUEL_METER:
+                arr = monthly.setdefault(END_USES[eu], {}).setdefault(FUEL_METER[fuel], [0.0] * 12)
+                arr[int(month) - 1] = round(arr[int(month) - 1] + val / J_PER_KWH, 1)
+    monthly = {eu: f for eu, f in monthly.items() if any(sum(v) > 0.05 for v in f.values())}
+    peaks = {}
+    for key, label in (("electricity_kwh", "electric_demand_kw"), ("heating_load_kwh", "heating_load_kw"),
+                       ("cooling_load_kwh", "cooling_load_kw"), ("natural_gas_kwh", "gas_demand_kw")):
+        vals = hourly.get(key, {}).get("values") or []
+        if vals and max(vals) > 0:
+            i = max(range(len(vals)), key=vals.__getitem__)
+            peaks[label] = {"value": round(vals[i], 2), "hour_of_year": i}
+    out = hourly.get("outdoor_c", {}).get("values") or []
+    if out:
+        peaks["min_outdoor_c"] = round(min(out), 1)
+        peaks["max_outdoor_c"] = round(max(out), 1)
+    return {"hourly": hourly, "monthly": monthly, "peaks": peaks}
 
 
 def _err_summary(txt: str) -> dict:
@@ -110,6 +204,8 @@ def _sql_results(sql: Path, period: str) -> dict:
             for row, col, units, val in _table(cur, "SystemSummary", "Time Setpoint Not Met"):
                 if row == "Facility":
                     out.setdefault("unmet_hours", {})[col] = _num(val)
+                elif col in ("During Heating", "During Cooling"):
+                    out.setdefault("unmet_hours_by_zone", {}).setdefault(row.title(), {})[col] = _num(val)
         sizing = {}
         for table in ("Zone Sensible Heating", "Zone Sensible Cooling"):
             rows = cur.execute(

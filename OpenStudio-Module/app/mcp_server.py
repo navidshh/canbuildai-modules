@@ -81,14 +81,15 @@ def build_server(project_id: str | None = None, owner: str | None = None, **sett
         if config.ALLOW_PATH_TOOLS:
             @mcp.tool()
             async def create_project_from_h2k(h2k_path: str, epw_path: str = "") -> str:
-                """Convert a local H2K file to an OSM project (deterministic converter). Returns project_id + report."""
+                """Convert a local H2K file to an OSM project (geometry agent + converter). Returns project_id + report."""
                 from .converter.pipeline import create_from_h2k
                 h2k = Path(h2k_path)
                 epw = Path(epw_path) if epw_path else None
                 ddy = epw.with_suffix(".ddy") if epw and epw.with_suffix(".ddy").exists() else None
                 res = await anyio.to_thread.run_sync(lambda: create_from_h2k(
                     owner or "local", h2k.name, h2k.read_bytes(),
-                    epw.read_bytes() if epw else None, ddy.read_bytes() if ddy else None))
+                    epw.read_bytes() if epw else None, ddy.read_bytes() if ddy else None,
+                    use_agent=config.GEOMETRY_AGENT))
                 return T.dumps(res)
 
             @mcp.tool()

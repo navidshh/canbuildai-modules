@@ -37,6 +37,10 @@ class Surface:
     height: float = 0.0
     perimeter: float = 0.0
     ceiling_type: str = ""    # attic/gable, cathedral, flat ...
+    label: str = ""
+    h2k_id: str = ""
+    adjacent: bool = False    # wall next to an enclosed unconditioned space (garage) / floor over one
+    slope: float = 0.0        # ceilings: roof rise/run
 
 
 @dataclass
@@ -50,6 +54,8 @@ class Opening:
     azimuth: float | None = None  # compass bearing of the outward normal; None = unknown
     overhang: float = 0.0
     level: str = "above"      # above | foundation
+    h2k_id: str = ""
+    parent: str = ""          # H2K id of the host wall / foundation component (doors' windows -> the wall)
 
     @property
     def area(self) -> float:
@@ -137,6 +143,7 @@ class BuildingSpec:
     openings: list[Opening] = field(default_factory=list)
     hvac: Hvac | None = None
     ventilators: list[Ventilator] = field(default_factory=list)
+    hfa_estimated: bool = False
     hot_water: HotWater | None = None
     occupants: float = 3.0
     lighting_kwh_day: float = 2.6
@@ -195,7 +202,8 @@ def _composite_rsi(e: ET.Element | None) -> float:
     return _f(e, "nominalInsulation")
 
 
-def _openings(parent: ET.Element, level: str, spec: BuildingSpec) -> None:
+def _openings(parent: ET.Element, level: str, spec: BuildingSpec, host: str | None = None) -> None:
+    host = host if host is not None else parent.get("id", "")
     comps = parent.find("Components")
     if comps is None:
         return
@@ -207,12 +215,14 @@ def _openings(parent: ET.Element, level: str, spec: BuildingSpec) -> None:
             continue
         spec.openings.append(Opening("window", _f(m, "width") / 1000, _f(m, "height") / 1000,
                                      int(_f(w, "number", 1)) or 1, 1 / rsi, _f(w, "shgc", 0.5),
-                                     _azimuth(w), _f(m, "overhangWidth"), level))
+                                     _azimuth(w), _f(m, "overhangWidth"), level, w.get("id", ""), host))
     for d in comps.findall("Door"):
         m = d.find("Measurements")
         rsi = _f(d, "rValue") or _f(d.find("Construction/Type"), "value", 0.5)
-        spec.openings.append(Opening("door", _f(m, "width"), _f(m, "height"), 1, 1 / max(rsi, 0.1), level=level))
-        _openings(d, level, spec)  # windows in doors
+        spec.openings.append(Opening("door", _f(m, "width"), _f(m, "height"), 1, 1 / max(rsi, 0.1),
+                                     azimuth=_azimuth(d) or _azimuth(parent), level=level, h2k_id=d.get("id", ""),
+                                     parent=host))
+        _openings(d, level, spec, host)  # windows in doors
     for h in comps.findall("FloorHeader"):
         m = h.find("Measurements")
         if level == "above":
@@ -234,6 +244,9 @@ def _foundation(e: ET.Element, kind: str, spec: BuildingSpec, temps: ET.Element 
         approx = True
     else:
         area, perim = _f(floor_m, "area"), _f(floor_m, "perimeter")
+        if area <= 0 and _f(floor_m, "width") > 0 and _f(floor_m, "length") > 0:
+            w, ln = _f(floor_m, "width"), _f(floor_m, "length")
+            area, perim = w * ln, perim or 2 * (w + ln)
         height = _f(wall_m, "height", 0.0 if kind == "slab" else 2.4)
         depth = _f(wall_m, "depth", 0.0)
     wc = e.find("Wall/Construction")
@@ -408,15 +421,21 @@ def parse_h2k(source: str | Path | bytes, file_id: str | None = None) -> Buildin
     for w in comps.findall("Wall"):
         m = w.find("Measurements")
         h, p = _f(m, "height"), _f(m, "perimeter")
-        spec.walls.append(Surface("wall", h * p, _f(w.find("Construction/Type"), "rValue", 2.0), h, p))
+        spec.walls.append(Surface("wall", h * p, _f(w.find("Construction/Type"), "rValue", 2.0), h, p,
+                                  label=(w.findtext("Label") or "").strip(), h2k_id=w.get("id", ""),
+                                  adjacent=w.get("adjacentEnclosedSpace") == "true"))
         _openings(w, "above", spec)
     for c in comps.findall("Ceiling"):
         spec.ceilings.append(Surface("ceiling", _f(c.find("Measurements"), "area"),
                                      _f(c.find("Construction/CeilingType"), "rValue", 5.0),
-                                     ceiling_type=_en(c.find("Construction"), "Type")))
+                                     ceiling_type=_en(c.find("Construction"), "Type"),
+                                     label=(c.findtext("Label") or "").strip(), h2k_id=c.get("id", ""),
+                                     slope=_f(c.find("Measurements/Slope"), "value")))
     for fl in comps.findall("Floor"):
         spec.exposed_floors.append(Surface("exposed_floor", _f(fl.find("Measurements"), "area"),
-                                           _f(fl.find("Construction/Type"), "rValue", 2.0)))
+                                           _f(fl.find("Construction/Type"), "rValue", 2.0),
+                                           label=(fl.findtext("Label") or "").strip(), h2k_id=fl.get("id", ""),
+                                           adjacent=fl.get("adjacentEnclosedSpace") == "true"))
     for tag, kind in (("Basement", "basement"), ("Walkout", "walkout"), ("Crawlspace", "crawlspace"), ("Slab", "slab")):
         for e in comps.findall(tag):
             fnd = _foundation(e, kind, spec, temps)
@@ -455,4 +474,21 @@ def parse_h2k(source: str | Path | bytes, file_id: str | None = None) -> Buildin
     spec.hot2000_results = _results(root)
     if not spec.foundations:
         spec.warnings.append("No foundation found; a slab-on-grade footprint is assumed")
+    if spec.hfa_above < 1 and spec_e is not None:
+        spec.hfa_above, spec.hfa_below = _f(spec_e, "aboveGradeHeatedFloorArea"), _f(spec_e, "belowGradeHeatedFloorArea")
+    if spec.hfa_above < 1 and spec.volume > 0:
+        _estimate_hfa(spec)
     return spec
+
+
+def _estimate_hfa(spec: BuildingSpec) -> None:
+    """Older H2K files carry no heated floor area: estimate it from the volume, wall heights and basements."""
+    bsm = [f for f in spec.foundations if f.kind in ("basement", "walkout")]
+    spec.hfa_below = round(sum(f.area for f in bsm), 1)
+    b_vol = sum(f.area * (f.wall_height or 2.4) for f in bsm)
+    walls = [w for w in spec.walls if w.kind == "wall" and w.area > 0]
+    h = sum(w.height * w.area for w in walls) / sum(w.area for w in walls) if walls else 2.44
+    spec.hfa_above = round(max(spec.volume - b_vol, 0.3 * spec.volume) / (h + 0.3), 1)
+    spec.hfa_estimated = True
+    spec.warnings.append(f"H2K file has no heated floor area; estimated {spec.hfa_above:.0f} m2 above grade and "
+                         f"{spec.hfa_below:.0f} m2 below grade from the house volume")

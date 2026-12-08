@@ -55,15 +55,26 @@ def _meta_path(pid: str) -> Path:
     return project_dir(pid) / "meta.json"
 
 
+def _retry(fn, tries: int = 20):
+    # Windows refuses to replace a file that another thread is reading (and vice versa).
+    for i in range(tries):
+        try:
+            return fn()
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
 def load_meta(pid: str) -> dict:
-    return json.loads(_meta_path(pid).read_text(encoding="utf-8"))
+    return json.loads(_retry(lambda: _meta_path(pid).read_text(encoding="utf-8")))
 
 
 def save_meta(pid: str, meta: dict) -> None:
     p = _meta_path(pid)
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    _retry(lambda: tmp.replace(p))
 
 
 def create_project(owner: str, name: str, h2k_bytes: bytes | None = None) -> str:
@@ -86,7 +97,7 @@ def list_projects(owner: str | None = None) -> list[dict]:
         if mp.exists():
             meta = json.loads(mp.read_text(encoding="utf-8"))
             if owner is None or meta.get("owner") == owner:
-                out.append({k: meta.get(k) for k in ("id", "name", "created")} | {"versions": len(meta["versions"])})
+                out.append({k: meta.get(k) for k in ("id", "name", "created", "status")} | {"versions": len(meta["versions"])})
     return sorted(out, key=lambda m: m["created"], reverse=True)
 
 

@@ -12,12 +12,16 @@ Rules:
 - Schedules: profile = [[until_hour, value], ...] ending at 24, e.g. [[6,18],[22,21],[24,18]].
 - Each edit creates a new version. If an edit was wrong, call undo. Do not run simulations unless asked or
   needed to answer (design_days is quick; annual takes ~10-60 s).
+- Geometry (plan shape, storeys, roof type, garage, where windows sit) can only be changed with
+  regenerate_geometry(instructions); it rebuilds the model from the H2K file, so earlier chat edits are lost -
+  confirm with the user first unless they asked for it, and offer to re-apply the edits afterwards.
+  get_geometry_spec shows the current massing.
 - After edits, reply with a short summary of what changed (object, old -> new, version). Be concise; no
   restating tool output verbatim."""
 
 ROUTER = """Classify the user's request to an OpenStudio house-model assistant. Reply with one word:
 query   - question/inspection only, no change to the model
-edit    - one or a few direct model changes (schedule, thermostat, HVAC swap, insulation, HRV...)
+edit    - one or a few direct model changes (schedule, thermostat, HVAC swap, insulation, HRV, reshape geometry...)
 complex - multi-step design work, comparisons/what-if studies, ambiguous goals, troubleshooting simulations"""
 
 

@@ -194,6 +194,21 @@ def furnace(model, zones, fuel_name="NaturalGas", capacity_kw=0.0, efficiency=0.
     return f"{label}: {capacity_kw or 'autosized'} kW, eff {efficiency:.2f}, serves {len(zones)} zones"
 
 
+def central_ac(model, zones, cooling_kw=0.0, cooling_cop=3.0, fan_w=300.0, name=None):
+    """Cooling-only ducted split AC (for houses heated by baseboards/boilers that also have central air)."""
+    label = name or "Central AC"
+    flow = cooling_kw * M3S_PER_KW if cooling_kw else 0.0
+    unit = OS.AirLoopHVACUnitarySystem(model)
+    unit.setName(label)
+    unit.setSupplyFan(_fan(model, f"{label} blower", flow, fan_w))
+    unit.setCoolingCoil(_dx_cooling(model, cooling_kw, cooling_cop, flow, f"{label} DX coil"))
+    if flow:
+        unit.setSupplyAirFlowRateDuringCoolingOperation(flow)
+    unit.resetSupplyAirFlowRateMethodWhenNoCoolingorHeatingisRequired()
+    _ducted(model, zones, label, unit, flow, main_zone(model, zones))
+    return f"{label}: {cooling_kw or 'autosized'} kW cooling, COP {cooling_cop:.2f}, serves {len(zones)} zones"
+
+
 def boiler_baseboard(model, zones, fuel_name="NaturalGas", capacity_kw=0.0, efficiency=0.85, name=None):
     fuel_name = fuel(fuel_name)
     label = name or f"{fuel_name} boiler"
