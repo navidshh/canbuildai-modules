@@ -1,8 +1,9 @@
 """FastAPI application for selecting representative HOT2000 files."""
 
-from datetime import datetime
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
+import re
 import shutil
 
 import pandas as pd
@@ -214,6 +215,19 @@ def _results_context(cluster: int) -> dict:
     }
 
 
+_FILE_ELEMENT = re.compile(rb"<File(?=[\s/>])(?![^>]*\bevaluationDate=)")
+
+
+def _write_download(source_path: Path, destination: Path) -> None:
+    """Copy a representative, restoring the ProgramInformation/File evaluationDate that the
+    sanitiser stripped; HOT2000 reports .h2k files without it as corrupted."""
+    if source_path.suffix.lower() != ".h2k":
+        shutil.copy2(source_path, destination)
+        return
+    stamp = f'<File evaluationDate="{date.today().isoformat()}"'.encode()
+    destination.write_bytes(_FILE_ELEMENT.sub(stamp, source_path.read_bytes(), count=1))
+
+
 def _download_path(filename: str) -> Path:
     if Path(filename).name != filename or Path(filename).suffix.lower() not in {
         ".h2k",
@@ -252,7 +266,7 @@ def predict(building: BuildingInput):
         raise HTTPException(status_code=503, detail=str(error)) from error
 
     filename = f"house_{datetime.now():%Y%m%d_%H%M%S}{source_path.suffix.lower()}"
-    shutil.copy2(source_path, _download_path(filename))
+    _write_download(source_path, _download_path(filename))
     return {
         "cluster": cluster,
         "filename": filename,

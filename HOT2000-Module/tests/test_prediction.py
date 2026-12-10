@@ -47,6 +47,8 @@ class ResidentialInputTests(unittest.TestCase):
                 download = client.get(result["download_path"])
                 self.assertEqual(download.status_code, 200)
                 self.assertTrue(download.content)
+                if result["filename"].endswith(".h2k"):
+                    self.assertRegex(download.content, rb'<File evaluationDate="\d{4}-\d{2}-\d{2}"')
 
     def test_missing_matching_input_is_rejected(self):
         payload = self.payload.copy()
