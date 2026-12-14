@@ -874,7 +874,7 @@ def place_openings(m: OS.Model, spec: BuildingSpec, res: Result, geom: dict) -> 
             if not done:
                 dropped.append(f"{o.kind} {o.h2k_id} ({o.width:.2f}x{o.height:.2f} m)")
     for w in hosts:
-        for kind, area, failed in _layout(m, w, c_door, az_of(w)):
+        for kind, area, failed in _layout(m, w, c_door, az_of(w), res.walls):
             placed[kind] += area
             if failed:
                 dropped.append(failed)
@@ -913,13 +913,18 @@ def _fit(w: Placed, o: Opening, k, width, height) -> bool:
 MAX_OVERHANG = 1.2  # m; deeper H2K entries are porch roofs/carports or data errors, not window eaves
 
 
-def add_overhang(ss: OS.SubSurface, depth: float, header: float) -> None:
+def add_overhang(ss: OS.SubSurface, depth: float, header: float, z_top: float | None = None) -> None:
     """HOT2000 overhang: `depth` projection at `header` m above the window head (usually the roof eave).
+    `z_top` = top of the modelled facade above the window: the overhang is never placed above it (H2K header
+    heights refer to the real house and would otherwise leave shades floating over the roof).
     Skipped when too high/shallow to shade the window (projection factor < 0.1)."""
     depth = min(depth, MAX_OVERHANG)
-    header = max(header, 0.1)
     zs = [p.z() for p in ss.vertices()]
-    if depth <= 0.05 or depth / (header + max(zs) - min(zs)) < 0.1:
+    head = max(zs)
+    header = max(header, 0.1)
+    if z_top is not None:
+        header = max(0.1, min(header, z_top - head))
+    if depth <= 0.05 or depth / (header + head - min(zs)) < 0.1:
         return
     sh = ss.addOverhang(depth, 0.1)
     if sh.is_initialized() and header > 0.1:
@@ -928,7 +933,26 @@ def add_overhang(ss: OS.SubSurface, depth: float, header: float) -> None:
                                                  for p in sh.vertices()]))
 
 
-def _layout(m, w: Placed, c_door, az) -> list[tuple[str, float, str | None]]:
+def _facade_top(w: Placed, x: float, y: float, walls: list) -> float:
+    """Top of the stack of coplanar exterior walls above plan point (x, y) on wall w (the eave line there)."""
+    nx, ny = w.normal
+    top = w.zb
+    for _ in range(6):
+        nxt = None
+        for o in walls:
+            if o.normal[0] * nx + o.normal[1] * ny < 0.99 or abs((o.p[0] - w.p[0]) * nx + (o.p[1] - w.p[1]) * ny) > 0.05:
+                continue
+            ln = math.dist(o.p, o.q)
+            t = ((x - o.p[0]) * (o.q[0] - o.p[0]) + (y - o.p[1]) * (o.q[1] - o.p[1])) / ln if ln > 0 else -1
+            if -0.01 <= t <= ln + 0.01 and abs(o.za - top) < 0.05 and o.zb > top + 0.01:
+                nxt = max(nxt or 0.0, o.zb)
+        if nxt is None:
+            break
+        top = nxt
+    return top
+
+
+def _layout(m, w: Placed, c_door, az, walls: list | None = None) -> list[tuple[str, float, str | None]]:
     """Spread the wall's openings evenly along it (doors in the middle of the sequence)."""
     if not w.slots:
         return []
@@ -967,7 +991,8 @@ def _layout(m, w: Placed, c_door, az) -> list[tuple[str, float, str | None]]:
             ss.setSubSurfaceType("FixedWindow")
             ss.setConstruction(env.glazing(m, o.u, o.shgc))
             ss.setName(f"Window {o.h2k_id}-{k + 1} {round(az):03d}deg U{o.u:.2f}")
-            add_overhang(ss, o.overhang, o.header)
+            add_overhang(ss, o.overhang, o.header,
+                         _facade_top(w, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, walls or [w]))
         out.append((o.kind, o.width * o.height, None))
     return out
 

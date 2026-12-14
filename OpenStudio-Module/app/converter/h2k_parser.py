@@ -114,6 +114,7 @@ class HotWater:
     volume_l: float
     energy_factor: float
     location: str
+    cop: float = 0.0          # heat pump water heaters: H2K heatPumpCoefficient
 
 
 @dataclass
@@ -454,6 +455,8 @@ def parse_h2k(source: str | Path | bytes, file_id: str | None = None) -> Buildin
         spec.hot_water = HotWater(_fuel(_en(dhw, "EnergySource")), _en(dhw, "TankType"),
                                   _f(dhw.find("TankVolume"), "value", 180), _f(dhw.find("EnergyFactor"), "value", 0.6),
                                   _en(dhw, "TankLocation"))
+        if "heat pump" in _norm(spec.hot_water.tank_type):
+            spec.hot_water.cop = _f(dhw, "heatPumpCoefficient", 2.5) or 2.5
     elif spec.hvac.heating == "combo":
         combo = house.find("HeatingCooling/Type1/ComboHeatDhw/ComboTankAndPump")
         spec.hot_water = HotWater(spec.hvac.heating_fuel, "Combo", _f(combo.find("TankCapacity") if combo is not None else None,

@@ -38,6 +38,16 @@ def check_model(model: OS.Model) -> dict:
             "design_days": [d.nameString() for d in model.getDesignDays()]}
 
 
+def _translate(m: OS.Model):
+    """Forward-translate to an EnergyPlus workspace, without OpenStudio's default US life-cycle-cost escalation
+    objects (unused here; each one adds a 'has no energy cost' warning)."""
+    ws = openstudio.energyplus.ForwardTranslator().translateModel(m)
+    lcc = ws.getObjectsByType(openstudio.IddObjectType("LifeCycleCost:UsePriceEscalation"))
+    if lcc:
+        ws.removeObjects(openstudio.UUIDVector([o.handle() for o in lcc]))
+    return ws
+
+
 def export_idf(model: OS.Model) -> str:
     """EnergyPlus input (IDF text) for an annual run, with the same outputs as the dashboard simulation.
     Run with: energyplus -w <weather.epw> in.idf"""
@@ -46,11 +56,11 @@ def export_idf(model: OS.Model) -> str:
     sc.setRunSimulationforSizingPeriods(False)
     sc.setRunSimulationforWeatherFileRunPeriods(True)
     _add_outputs(m)
+    _prune_meters(m)
     reports = m.getOutputTableSummaryReports()
     if "AllSummary" not in [str(r) for r in reports.summaryReports()]:
         reports.addSummaryReport("AllSummary")
-    ws = openstudio.energyplus.ForwardTranslator().translateModel(m)
-    return str(ws)
+    return str(_translate(m))
 
 
 def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None = None) -> dict:
@@ -71,12 +81,12 @@ def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None
     sc.setRunSimulationforWeatherFileRunPeriods(period == "annual")
     if period == "annual":
         _add_outputs(m)
+    _prune_meters(m)
     reports = m.getOutputTableSummaryReports()
     if "AllSummary" not in [str(r) for r in reports.summaryReports()]:
         reports.addSummaryReport("AllSummary")
     run_dir.mkdir(parents=True, exist_ok=True)
-    ft = openstudio.energyplus.ForwardTranslator()
-    ws = ft.translateModel(m)
+    ws = _translate(m)
     idf = run_dir / "in.idf"
     ws.save(openstudio.path(str(idf)), True)
     cmd = [exe, "-d", str(run_dir), "-p", "eplus"]
@@ -115,6 +125,15 @@ def _model_fuels(m: OS.Model) -> set[str]:
         elif f == "FuelOil#2":
             fuels.add("FuelOilNo2")
     return fuels
+
+
+def _prune_meters(m: OS.Model) -> None:
+    """Drop fuel meters for fuels the model does not use (EnergyPlus warns 'invalid Key Name' for each)."""
+    fuels = _model_fuels(m)
+    for om in m.getOutputMeters():
+        fuel = om.name().split(":")[0]
+        if fuel in FUEL_METER and fuel not in fuels:
+            om.remove()
 
 
 def _add_outputs(m: OS.Model) -> None:

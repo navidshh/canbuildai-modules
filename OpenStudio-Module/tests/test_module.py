@@ -100,16 +100,20 @@ class ConverterTests(unittest.TestCase):
         spec = parse_h2k(SAMPLE)
         model, _ = build_model(spec, None, massing.box_spec(spec))
         heights = set()
+        eave = max(p.z() for s in model.getSurfaces() if s.surfaceType() == "Wall"
+                   and s.outsideBoundaryCondition() == "Outdoors" for p in s.vertices())
         for g in model.getShadingSurfaceGroups():
             if not g.shadedSubSurface().is_initialized():
                 continue
             head = max(p.z() for p in g.shadedSubSurface().get().vertices())
             for s in g.shadingSurfaces():
                 v = s.vertices()
+                self.assertLessEqual(min(p.z() for p in v), eave + 1e-6)  # never floating above the roof line
                 depth = min(max(p.x() for p in v) - min(p.x() for p in v), max(p.y() for p in v) - min(p.y() for p in v))
                 self.assertLessEqual(depth, massing.MAX_OVERHANG + 1e-6)
                 heights.add(round(min(p.z() for p in v) - head, 1))
-        self.assertIn(2.5, heights)  # 1A1HD00029: main-floor windows shaded by the eave 2.46 m above
+        # 1A1HD00029: main-floor windows are shaded by the roof eave (H2K header 2.46 m, clamped to the model's eave)
+        self.assertTrue(any(h >= 2.0 for h in heights), heights)
 
 
 @unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")

@@ -197,8 +197,10 @@ def systems(m: OS.Model, sizes: dict | None = None) -> list[dict]:
         cap = _capacity_kw(w, sizes, "heaterMaximumCapacity")
         vol = _opt(w.tankVolume())
         eff = _opt(w.heaterThermalEfficiency())
-        add("Domestic hot water", "Storage water heater", w, _fuel(w.heaterFuelType()), cap,
-            f"{eff * 100:.0f}% thermal" if eff else None, [], f"{vol * 1000:.0f} L tank" if vol else None)
+        hp = bool(eff and eff > 1.0)  # heat pump water heaters are modelled with their COP as efficiency
+        add("Domestic hot water", "Heat pump water heater" if hp else "Storage water heater", w, _fuel(w.heaterFuelType()),
+            cap, (f"COP {eff:.1f}" if hp else f"{eff * 100:.0f}% thermal") if eff else None, [],
+            f"{vol * 1000:.0f} L tank" if vol else None)
     return rows
 
 

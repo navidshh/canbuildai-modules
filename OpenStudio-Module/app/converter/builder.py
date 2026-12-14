@@ -605,11 +605,19 @@ class _Builder:
             return
         t = w.tank_type.lower()
         instant = "instantaneous" in t or "tankless" in t
-        eff = 1.0 if w.fuel == "Electricity" else (0.92 if "condens" in t else 0.85 if instant else 0.8)
+        hp = w.cop > 0
+        eff = w.cop if hp else 1.0 if w.fuel == "Electricity" else (0.92 if "condens" in t else 0.85 if instant else 0.8)
         vol = 10.0 if instant else max(w.volume_l, 40.0)
         q_load = 243 * 4186 * 38.9 / 3.6e6
-        ua = 0.1 if instant else max(0.3, (q_load / max(w.energy_factor, 0.3) - q_load / eff) * 3.6e6 / 86400 / 37.5)
-        cap = 3000.0 if w.fuel == "Electricity" else (30000.0 if instant else 10000.0)
+        # standby UA from the energy factor (heat pump tanks: losses of an equivalent resistance tank)
+        ua = 0.1 if instant else max(0.3, (q_load / max(w.energy_factor, 0.3) - q_load / (1.0 if hp else eff))
+                                     * 3.6e6 / 86400 / 37.5)
+        draw = [(6, 0.0), (9, 1.0), (12, 0.0), (13, 0.5), (17, 0.0), (21, 0.6), (23, 0.4), (24, 0.0)]
+        t_mains = 10.0
+        t_use = min(43.0, s.dhw_temp_c - 5)  # mixed temperature at the fixtures, below the tank setpoint
+        hot_peak = s.dhw_l_day / 1000 / sch.full_load_hours(draw) / 3600  # m3/s of tank-temperature water
+        peak_w = hot_peak * 1000 * 4186 * max(s.dhw_temp_c - t_mains, 1)
+        cap = max(4500.0, 1.2 * peak_w) if w.fuel == "Electricity" else (30000.0 if instant else max(10000.0, 1.2 * peak_w))
         loop = OS.PlantLoop(m)
         loop.setName("Service hot water loop")
         loop.setMaximumLoopFlowRate(1e-4)
@@ -624,7 +632,8 @@ class _Builder:
         pump.setRatedPowerConsumption(0.2)
         pump.addToNode(loop.supplyInletNode())
         wh = OS.WaterHeaterMixed(m)
-        wh.setName(f"{w.fuel} water heater {vol:.0f} L EF {w.energy_factor:.2f}")
+        wh.setName(f"{w.fuel} {'heat pump ' if hp else ''}water heater {vol:.0f} L "
+                   + (f"COP {w.cop:.1f}" if hp else f"EF {w.energy_factor:.2f}"))
         wh.setTankVolume(vol / 1000)
         wh.setHeaterFuelType(w.fuel)
         wh.setHeaterMaximumCapacity(cap)
@@ -642,11 +651,11 @@ class _Builder:
         wh.setUseSideDesignFlowRate(1e-4)
         loop.addSupplyBranchForComponent(wh)
         OS.SetpointManagerScheduled(m, tank_t).addToNode(loop.supplyOutletNode())
-        draw = [(6, 0.0), (9, 1.0), (12, 0.0), (13, 0.5), (17, 0.0), (21, 0.6), (23, 0.4), (24, 0.0)]
         wud = OS.WaterUseEquipmentDefinition(m)
         wud.setName(f"Domestic hot water {s.dhw_l_day:.0f} L/day")
-        wud.setPeakFlowRate(s.dhw_l_day / 1000 / sch.full_load_hours(draw) / 3600)
-        wud.setTargetTemperatureSchedule(sch.ruleset(m, f"DHW temperature {s.dhw_temp_c:g}C", [(24, s.dhw_temp_c)], "temperature"))
+        # H2K L/day is water at the tank temperature; fixtures draw mixed water (same energy, more volume)
+        wud.setPeakFlowRate(hot_peak * (s.dhw_temp_c - t_mains) / (t_use - t_mains))
+        wud.setTargetTemperatureSchedule(sch.ruleset(m, f"DHW use temperature {t_use:g}C", [(24, t_use)], "temperature"))
         wue = OS.WaterUseEquipment(wud)
         wue.setName(wud.nameString())
         wue.setFlowRateFractionSchedule(sch.ruleset(m, "DHW draw profile", draw))
@@ -654,7 +663,8 @@ class _Builder:
         conn = OS.WaterUseConnections(m)
         conn.addWaterUseEquipment(wue)
         loop.addDemandBranchForComponent(conn)
-        self.rep.notes.append(f"DHW: {wh.nameString()}, thermal eff {eff:.2f}, UA {ua:.2f} W/K")
+        self.rep.notes.append(f"DHW: {wh.nameString()}, thermal eff {eff:.2f}, UA {ua:.2f} W/K, "
+                              f"{cap / 1000:.1f} kW, fixtures at {t_use:g} C")
 
     # ------------------------------------------------------------ site & outputs
     def site(self, weather: WeatherFiles | None):
