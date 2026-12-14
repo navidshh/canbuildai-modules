@@ -201,7 +201,8 @@ def store_weather(pid: str, epw_bytes: bytes, ddy_bytes: bytes | None, station: 
     (d / "weather.epw").write_bytes(epw_bytes)
     if ddy_bytes:
         (d / "weather.ddy").write_bytes(ddy_bytes)
-    w = {"epw": str(d / "weather.epw"), "ddy": str(d / "weather.ddy") if ddy_bytes else None, "station": station}
+    w = {"epw": str(d / "weather.epw"), "ddy": str(d / "weather.ddy") if ddy_bytes else None, "station": station,
+         "uploaded": True}
     meta = load_meta(pid)
     meta["weather"] = w
     save_meta(pid, meta)

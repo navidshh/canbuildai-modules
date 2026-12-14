@@ -529,8 +529,12 @@ def check_model(project_id: str) -> dict:
 @tool()
 def run_simulation(project_id: str, period: str = "annual") -> dict:
     """Run EnergyPlus. period: annual (end uses GJ, unmet hours, comparison with HOT2000) | design_days (sizing)."""
+    meta = store.load_meta(project_id)
+    if meta.get("source_kind") == "plan" and not meta.get("inputs_ready") and period == "annual":
+        return {"ok": False, "error": "Model inputs from the architectural plan are incomplete: the user must complete "
+                                      "and confirm them in the Model tab before an annual simulation"}
     m = store.load_model(project_id)
-    epw = store.load_meta(project_id).get("weather", {}).get("epw")
+    epw = meta.get("weather", {}).get("epw")
     rd = store.run_dir(project_id)
     res = sim.run(m, rd, period, Path(epw) if epw else None)
     spec = store.read_json(project_id, "spec.json", {}) or {}

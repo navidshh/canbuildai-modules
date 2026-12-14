@@ -17,7 +17,8 @@ from . import config
 from .agent.bedrock_agent import OsmAgent
 from .auth import current_user
 from .converter.h2k_parser import H2KParseError
-from .converter.pipeline import set_status, start_from_h2k
+from .converter.pipeline import plan_inputs, set_status, start_from_h2k, start_from_plan, update_plan_inputs
+from .converter.plan_reader import PlanReadError
 from .osm_tools import project_store as store
 from .osm_tools import report as R
 from .osm_tools import tools as T
@@ -85,6 +86,12 @@ class UndoIn(BaseModel):
     to_version: int | None = None
 
 
+class InputsIn(BaseModel):
+    values: dict = {}
+    confirm: list[str] = []
+    typical: str | None = None  # fill empty fields of a section (site|envelope|hvac|dhw|all) with typical values
+
+
 def _project(pid: str, user: str) -> dict:
     try:
         return store.check_owner(pid, user)
@@ -127,16 +134,50 @@ def list_projects(user: str = Depends(current_user)):
 
 
 @app.post("/api/osm/projects")
-async def create_project(h2k: UploadFile = File(...), epw: UploadFile | None = File(None),
-                         ddy: UploadFile | None = File(None), name: str = Form(""),
+async def create_project(h2k: UploadFile | None = File(None), plan: UploadFile | None = File(None),
+                         epw: UploadFile | None = File(None), ddy: UploadFile | None = File(None), name: str = Form(""),
                          user: str = Depends(current_user)):
-    data, epw_b, ddy_b = await _read(h2k), await _read(epw), await _read(ddy)
+    """`h2k` = HOT2000 file, or `plan` = architectural drawings (PDF): the geometry is read from the drawings and
+    the envelope/HVAC inputs are completed in the dashboard (GET/PUT .../inputs) before simulating."""
+    upload = plan or h2k
+    if upload is None:
+        raise HTTPException(422, "upload an H2K file (h2k) or an architectural plan PDF (plan)")
+    data, epw_b, ddy_b = await _read(upload), await _read(epw), await _read(ddy)
+    is_pdf = data[:1024].lstrip().startswith(b"%PDF") or (upload.filename or "").lower().endswith(".pdf")
     try:
         # parse inline (422 on a bad file); geometry agent + build continue in the background (API Gateway 29 s limit)
+        if is_pdf:
+            return await anyio.to_thread.run_sync(lambda: start_from_plan(
+                user, name or upload.filename or "plan.pdf", data, epw_b, ddy_b))
         return await anyio.to_thread.run_sync(lambda: start_from_h2k(
-            user, name or h2k.filename or "house.h2k", data, epw_b, ddy_b))
+            user, name or upload.filename or "house.h2k", data, epw_b, ddy_b))
+    except PlanReadError as exc:
+        raise HTTPException(422, f"Not a readable PDF plan: {exc}") from exc
     except H2KParseError as exc:
         raise HTTPException(422, f"Not a readable H2K file: {exc}") from exc
+
+
+def _plan_project(pid: str, user: str) -> dict:
+    meta = _project(pid, user)
+    if meta.get("source_kind") != "plan":
+        raise HTTPException(404, "model inputs only exist for projects created from an architectural plan")
+    return meta
+
+
+@app.get("/api/osm/projects/{pid}/inputs")
+def get_inputs(pid: str, user: str = Depends(current_user)):
+    """Envelope/HVAC/DHW/site inputs of a plan project: fields, values + source (plan|user|typical), readiness."""
+    _plan_project(pid, user)
+    return plan_inputs(pid)
+
+
+@app.put("/api/osm/projects/{pid}/inputs")
+async def put_inputs(pid: str, body: InputsIn, user: str = Depends(current_user)):
+    _plan_project(pid, user)
+    r = await anyio.to_thread.run_sync(lambda: update_plan_inputs(pid, body.values, body.confirm, body.typical))
+    if not r.get("ok"):
+        raise HTTPException(400, r.get("error"))
+    return r
 
 
 @app.get("/api/osm/projects/{pid}")
@@ -224,6 +265,10 @@ def _sim_state(pid: str, **state) -> None:
 @app.post("/api/osm/projects/{pid}/simulate")
 async def simulate(pid: str, body: SimIn, user: str = Depends(current_user)):
     meta = _ready(pid, user)
+    if meta.get("source_kind") == "plan" and not meta.get("inputs_ready"):
+        raise HTTPException(409, "complete and confirm the model inputs (envelope, HVAC, hot water, location) first")
+    if (meta.get("rebuild") or {}).get("status") == "running":
+        raise HTTPException(409, "the model is being rebuilt with the new inputs; try again in a few seconds")
     if body.wait:
         return await anyio.to_thread.run_sync(lambda: _tool("run_simulation", pid, {"period": body.period}))
     sim = meta.get("sim") or {}
@@ -328,6 +373,22 @@ def download(pid: str, version: int | None = None, user: str = Depends(current_u
         raise HTTPException(404, f"version {n} not found")
     stem = (meta.get("name") or pid).rsplit(".", 1)[0]
     return FileResponse(path, filename=f"{stem}_v{n}.osm", media_type="application/octet-stream")
+
+
+@app.get("/api/osm/projects/{pid}/download.idf")
+async def download_idf(pid: str, version: int | None = None, user: str = Depends(current_user)):
+    """EnergyPlus input file of the model (annual run, same outputs as the dashboard); pair with the project EPW."""
+    meta = _ready(pid, user)
+    try:
+        n = version or store.current_version(pid)
+        model = store.load_model(pid, n)
+    except store.ProjectError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    from .osm_tools import simulate as sim
+    text = await anyio.to_thread.run_sync(lambda: sim.export_idf(model))
+    stem = (meta.get("name") or pid).rsplit(".", 1)[0]
+    return Response(text, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{stem}_v{n}.idf"'})
 
 
 @app.get("/api/osm/projects/{pid}/geometry")

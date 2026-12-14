@@ -259,6 +259,10 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(c.post(f"/api/osm/projects/{pid}/tools/get_object", json={"name": "nope"}).status_code, 400)
             r = c.get(f"/api/osm/projects/{pid}/download")
             self.assertTrue(r.content.startswith(b"\nOS:Version") or b"OS:Version" in r.content[:200])
+            r = c.get(f"/api/osm/projects/{pid}/download.idf")
+            self.assertEqual(r.status_code, 200)
+            self.assertIn(b"Output:Meter", r.content)
+            self.assertIn(".idf", r.headers["content-disposition"])
             self.assertEqual(c.get("/api/osm/projects/ffffffffffff").status_code, 404)
 
             # A slow model call must not leave the SSE connection silent (proxies drop idle streams).
@@ -281,3 +285,68 @@ class ApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanTests(unittest.TestCase):
+    """Architectural plan (PDF) projects: geometry from the (scripted) plan reader, inputs completed by the user."""
+
+    def test_plan_upload_inputs_gate_simulation(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from app import main
+        data = Path(__file__).with_name("data")
+        plan = json.loads((data / "sample_plan.json").read_text())
+        fake = FakeBedrock([tool_use("check_plan", {"plan": plan}), tool_use("submit_plan", {"plan": plan}, "t2")])
+        config.PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+        c = TestClient(main.app)  # no lifespan: the MCP session manager may only start once per process
+        with patch("app.agent.bedrock_agent.bedrock_client", return_value=fake):
+            self.assertEqual(c.post("/api/osm/projects", files={"plan": ("x.pdf", b"%PDF-1.4 junk")}).status_code, 422)
+            r = c.post("/api/osm/projects", files={"plan": ("maple.pdf", (data / "sample_plan.pdf").read_bytes())})
+            self.assertEqual(r.status_code, 200, r.text)
+            pid = r.json()["project_id"]
+            for _ in range(240):
+                meta = c.get(f"/api/osm/projects/{pid}").json()["meta"]
+                if meta["status"] != "building":
+                    break
+                time.sleep(0.25)
+            self.assertEqual(meta["status"], "ready", meta)
+            self.assertFalse(meta["inputs_ready"])
+            first = fake.requests[0]["messages"][0]["content"]
+            self.assertTrue(any("image" in b for b in first) and any("MAPLE STREET" in b.get("text", "") for b in first))
+            g = c.get(f"/api/osm/projects/{pid}/geometry").json()
+            self.assertTrue(any(s["type"] == "Door" for s in g["subsurfaces"]))
+            inp = c.get(f"/api/osm/projects/{pid}/inputs").json()
+            self.assertFalse(inp["ready"])
+            self.assertIn("wall_rsi", inp["unconfirmed"])
+            self.assertIn("heating_system", inp["missing"])
+            self.assertEqual(c.post(f"/api/osm/projects/{pid}/simulate", json={"period": "annual"}).status_code, 409)
+            self.assertEqual(c.put(f"/api/osm/projects/{pid}/inputs", json={"values": {"wall_rsi": 99}}).status_code, 400)
+
+            def put(body):
+                r = c.put(f"/api/osm/projects/{pid}/inputs", json=body)
+                self.assertEqual(r.status_code, 200, r.text)
+                for _ in range(240):
+                    r = c.get(f"/api/osm/projects/{pid}/inputs").json()
+                    if r["rebuild"].get("status") != "running":
+                        return r
+                    time.sleep(0.25)
+
+            r = put({"values": {"heating_system": "heat_pump", "ach50": 1.5}, "typical": "all"})
+            self.assertEqual(r["rebuild"]["status"], "done", r["rebuild"])
+            self.assertFalse(r["ready"])  # plan values still unconfirmed
+            r = put({"confirm": r["unconfirmed"]})
+            self.assertTrue(r["ready"], r)
+            hvac = {f["key"]: f for f in r["sections"]["hvac"]["fields"]}
+            self.assertEqual(hvac["heating_fuel"]["source"], "typical")
+            self.assertNotIn("cooling", hvac)  # a heat pump provides the cooling
+            self.assertTrue(c.get(f"/api/osm/projects/{pid}").json()["meta"]["inputs_ready"])
+            d = c.get(f"/api/osm/projects/{pid}/results").json()
+            self.assertTrue(any("heat pump" in (s.get("equipment") or "").lower() for s in d["systems"]), d["systems"])
+            self.assertEqual(d["building"]["ach50"], 1.5)
+            if not TEST_EPW.exists():
+                return
+            r = c.post(f"/api/osm/projects/{pid}/weather", files={"epw": ("w.epw", TEST_EPW.read_bytes())})
+            self.assertEqual(r.status_code, 200, r.text)
+            r = c.post(f"/api/osm/projects/{pid}/simulate", json={"period": "design_days", "wait": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json().get("severe"), 0, r.json())

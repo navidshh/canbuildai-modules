@@ -1,0 +1,202 @@
+{
+ "project": {
+  "province": "ON",
+  "city": "Ottawa",
+  "front_faces": "S",
+  "north_evidence": "north arrow on A-101",
+  "house_type": "Single detached",
+  "storeys": "Two storeys"
+ },
+ "foundations": [
+  {
+   "kind": "basement",
+   "depth_below_grade": 1.8,
+   "wall_height": 2.44,
+   "heated": true
+  }
+ ],
+ "geometry": {
+  "levels": [
+   {
+    "name": "Basement",
+    "role": "basement",
+    "z0": -1.8,
+    "height": 2.68,
+    "foundation": 0,
+    "blocks": [
+     {
+      "x0": 0,
+      "y0": 0,
+      "x1": 10.4,
+      "y1": 8.2
+     }
+    ]
+   },
+   {
+    "name": "Main Floor",
+    "role": "main",
+    "z0": 0.88,
+    "height": 2.74,
+    "blocks": [
+     {
+      "x0": 0,
+      "y0": 0,
+      "x1": 10.4,
+      "y1": 8.2
+     }
+    ]
+   },
+   {
+    "name": "Second Floor",
+    "role": "storey2",
+    "z0": 3.62,
+    "height": 2.44,
+    "blocks": [
+     {
+      "x0": 0,
+      "y0": 0,
+      "x1": 10.4,
+      "y1": 8.2
+     }
+    ]
+   },
+   {
+    "name": "Garage",
+    "role": "garage",
+    "z0": 0,
+    "height": 2.9,
+    "blocks": [
+     {
+      "x0": 10.4,
+      "y0": 0,
+      "x1": 16.5,
+      "y1": 6.7
+     }
+    ]
+   }
+  ],
+  "roofs": [
+   {
+    "level": "Second Floor",
+    "x0": 0,
+    "y0": 0,
+    "x1": 10.4,
+    "y1": 8.2,
+    "type": "gable",
+    "ridge": "x",
+    "pitch": 0.5,
+    "space": "attic"
+   },
+   {
+    "level": "Garage",
+    "x0": 10.4,
+    "y0": 0,
+    "x1": 16.5,
+    "y1": 6.7,
+    "type": "gable",
+    "ridge": "y",
+    "pitch": 0.33,
+    "space": "attic"
+   }
+  ],
+  "rationale": "Rectangular two-storey house with attached single garage on the right"
+ },
+ "openings": [
+  {
+   "id": "D1",
+   "kind": "door",
+   "level": "Main Floor",
+   "facade": "front",
+   "width": 0.91,
+   "height": 2.03
+  },
+  {
+   "id": "D2",
+   "kind": "door",
+   "level": "Main Floor",
+   "facade": "back",
+   "width": 1.8,
+   "height": 2.03
+  },
+  {
+   "id": "W1",
+   "kind": "window",
+   "level": "Main Floor",
+   "facade": "front",
+   "width": 1.5,
+   "height": 1.5,
+   "count": 2
+  },
+  {
+   "id": "W2",
+   "kind": "window",
+   "level": "Main Floor",
+   "facade": "back",
+   "width": 1.2,
+   "height": 1.2,
+   "count": 2
+  },
+  {
+   "id": "W3",
+   "kind": "window",
+   "level": "Main Floor",
+   "facade": "left",
+   "width": 0.9,
+   "height": 1.2,
+   "count": 1
+  },
+  {
+   "id": "W4",
+   "kind": "window",
+   "level": "Second Floor",
+   "facade": "front",
+   "width": 1.2,
+   "height": 1.2,
+   "count": 3
+  },
+  {
+   "id": "W5",
+   "kind": "window",
+   "level": "Second Floor",
+   "facade": "back",
+   "width": 1.0,
+   "height": 1.2,
+   "count": 2
+  },
+  {
+   "id": "W6",
+   "kind": "window",
+   "level": "Second Floor",
+   "facade": "left",
+   "width": 0.6,
+   "height": 0.9,
+   "count": 1
+  },
+  {
+   "id": "W7",
+   "kind": "window",
+   "level": "Basement",
+   "facade": "back",
+   "width": 0.9,
+   "height": 0.45,
+   "count": 2
+  }
+ ],
+ "hints": {
+  "wall_rsi": {
+   "value": 3.6,
+   "evidence": "Wall type W1: 2x6 @ 16\" with R-22 batt + R-5 continuous"
+  },
+  "ceiling_rsi": {
+   "value": 8.8,
+   "evidence": "Attic: R-50 blown cellulose"
+  },
+  "window_u": {
+   "value": 1.4,
+   "evidence": "Windows: triple glazed, U-0.25"
+  }
+ },
+ "notes": [
+  "Basement depth assumed 1.8 m below grade from the section"
+ ]
+}

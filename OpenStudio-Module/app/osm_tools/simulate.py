@@ -38,6 +38,21 @@ def check_model(model: OS.Model) -> dict:
             "design_days": [d.nameString() for d in model.getDesignDays()]}
 
 
+def export_idf(model: OS.Model) -> str:
+    """EnergyPlus input (IDF text) for an annual run, with the same outputs as the dashboard simulation.
+    Run with: energyplus -w <weather.epw> in.idf"""
+    m = model.clone(True).to_Model()
+    sc = m.getSimulationControl()
+    sc.setRunSimulationforSizingPeriods(False)
+    sc.setRunSimulationforWeatherFileRunPeriods(True)
+    _add_outputs(m)
+    reports = m.getOutputTableSummaryReports()
+    if "AllSummary" not in [str(r) for r in reports.summaryReports()]:
+        reports.addSummaryReport("AllSummary")
+    ws = openstudio.energyplus.ForwardTranslator().translateModel(m)
+    return str(ws)
+
+
 def run(model: OS.Model, run_dir: Path, period: str = "annual", epw: Path | None = None) -> dict:
     """period: annual (needs EPW) | design_days (sizing periods only, fast)."""
     if epw is None and model.weatherFile().is_initialized() and model.weatherFile().get().path().is_initialized():
