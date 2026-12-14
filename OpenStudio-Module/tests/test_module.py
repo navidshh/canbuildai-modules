@@ -71,6 +71,29 @@ class ConverterTests(unittest.TestCase):
                 res = create_from_h2k("bob", f.name, f.read_bytes())
                 self.assertEqual(res["check"]["translation_errors"], 0, res["check"]["errors"])
 
+    def test_openings_are_spread_out(self):
+        import math
+        from app.converter import massing
+        from app.converter.builder import build_model
+        spec = parse_h2k(SAMPLE)
+        model, _ = build_model(spec, None, massing.box_spec(spec))
+        door_walls, offsets = set(), []
+        for s in model.getSurfaces():
+            subs = list(s.subSurfaces())
+            if not subs:
+                continue
+            vs = s.vertices()
+            x0, y0 = min(v.x() for v in vs), min(v.y() for v in vs)
+            length = math.hypot(max(v.x() for v in vs) - x0, max(v.y() for v in vs) - y0)
+            for ss in subs:
+                if ss.subSurfaceType() == "Door":
+                    door_walls.add(s.nameString())
+                else:
+                    c = ss.centroid()
+                    offsets.append(math.hypot(c.x() - x0, c.y() - y0) / length)
+        self.assertGreater(len(door_walls), 1)
+        self.assertAlmostEqual(sum(offsets) / len(offsets), 0.5, delta=0.15)
+
 
 @unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")
 class ToolTests(unittest.TestCase):

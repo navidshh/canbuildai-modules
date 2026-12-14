@@ -73,6 +73,7 @@ class Placed:
     zb: float
     normal: tuple[float, float]
     used: float = 0.1
+    slots: list = field(default_factory=list)  # openings assigned to this wall, laid out by _layout
 
 
 @dataclass
@@ -838,6 +839,8 @@ def place_openings(m: OS.Model, spec: BuildingSpec, res: Result, geom: dict) -> 
     def az_of(w: Placed):
         return (math.degrees(math.atan2(w.normal[0], w.normal[1])) + na) % 360
 
+    front = (180 + na) % 360
+    n_doors = 0
     for o in sorted(spec.openings, key=lambda o: -o.width * o.height):
         lvl = o_map.get(o.h2k_id) or w_map.get(o.parent)
         if lvl not in levels:
@@ -849,26 +852,32 @@ def place_openings(m: OS.Model, spec: BuildingSpec, res: Result, geom: dict) -> 
         else:
             cand_levels = [lvl]
         for k in range(o.count):
-            w_need, h = o.width, o.height
+            target = o.azimuth
+            if o.kind == "door" and target is None:
+                # H2K doors carry no orientation: front door first, then back, then the sides
+                target = (front + (0, 180, 90, 270)[n_doors % 4]) % 360
+                n_doors += 1
             done = False
             tries = [(cand_levels, t) for t in (46.0, 91.0, 181.0)] + [(storeys + fnd_levels, t) for t in (46.0, 181.0)]
             for lv_names, tol in tries:
                 cands = [w for w in hosts if w.level in lv_names and
-                         (o.azimuth is None or _ang(az_of(w), o.azimuth) <= tol)]
-                if o.kind == "door" and o.azimuth is None:
-                    cands.sort(key=lambda w: _ang(az_of(w), (180 + na) % 360))
-                else:
-                    cands.sort(key=lambda w: (_ang(az_of(w), o.azimuth) if o.azimuth is not None else 0,
-                                              -(math.dist(w.p, w.q) - w.used)))
+                         (target is None or _ang(az_of(w), target) <= tol)]
+                cands.sort(key=lambda w: (_ang(az_of(w), target) if target is not None else 0,
+                                          sum(s["o"].kind == "door" for s in w.slots) if o.kind == "door" else 0,
+                                          -(math.dist(w.p, w.q) - w.used)))
                 for w in cands:
-                    if _place(m, w, o, k, w_need, h, c_door, az_of(w)):
-                        placed[o.kind] += o.width * o.height
+                    if _fit(w, o, k, o.width, o.height):
                         done = True
                         break
                 if done:
                     break
             if not done:
                 dropped.append(f"{o.kind} {o.h2k_id} ({o.width:.2f}x{o.height:.2f} m)")
+    for w in hosts:
+        for kind, area, failed in _layout(m, w, c_door, az_of(w)):
+            placed[kind] += area
+            if failed:
+                dropped.append(failed)
     want = {k: sum(o.area for o in spec.openings if o.kind == k) for k in ("window", "door")}
     if dropped:
         res.warnings.append(f"{len(dropped)} openings did not fit on the modelled walls: " + ", ".join(dropped[:8]))
@@ -877,7 +886,8 @@ def place_openings(m: OS.Model, spec: BuildingSpec, res: Result, geom: dict) -> 
             "door_area_placed": round(placed["door"], 1), "openings_dropped": dropped}
 
 
-def _place(m, w: Placed, o: Opening, k, width, height, c_door, az) -> bool:
+def _fit(w: Placed, o: Opening, k, width, height) -> bool:
+    """Reserve room for one opening on wall w; geometry is created later by _layout."""
     length = math.dist(w.p, w.q)
     span = w.zb - w.za
     gap = 0.15
@@ -895,35 +905,54 @@ def _place(m, w: Placed, o: Opening, k, width, height, c_door, az) -> bool:
     width = o.width * o.height / h if h < height else width
     if w.used + width + gap > length:
         return False
-    s0 = w.used
     w.used += width + gap
-    ux, uy = (w.q[0] - w.p[0]) / length, (w.q[1] - w.p[1]) / length
-    a = (w.p[0] + ux * s0, w.p[1] + uy * s0)
-    b = (w.p[0] + ux * (s0 + width), w.p[1] + uy * (s0 + width))
-    z0, z1 = w.za + sill, w.za + sill + h
-    pts = [(a[0], a[1], z1), (a[0], a[1], z0), (b[0], b[1], z0), (b[0], b[1], z1)]
-    ss = OS.SubSurface(openstudio.Point3dVector([openstudio.Point3d(*p) for p in pts]), m)
-    n = ss.outwardNormal()
-    if n.x() * w.normal[0] + n.y() * w.normal[1] < 0:
-        ss.setVertices(openstudio.reverse(ss.vertices()))
-    if not ss.setSurface(w.surface):
-        ss.remove()
-        w.used = s0
-        return False
-    if o.kind == "door":
-        ss.setSubSurfaceType("Door")
-        rsi = round(1 / o.u, 3)
-        if rsi not in c_door:
-            c_door[rsi] = env.opaque(m, "door", rsi, f"Ext door RSI {rsi:.2f}")
-        ss.setConstruction(c_door[rsi])
-        ss.setName(f"Door {o.h2k_id} {round(az):03d}deg")
-    else:
-        ss.setSubSurfaceType("FixedWindow")
-        ss.setConstruction(env.glazing(m, o.u, o.shgc))
-        ss.setName(f"Window {o.h2k_id}-{k + 1} {round(az):03d}deg U{o.u:.2f}")
-        if o.overhang > 0.05:
-            ss.addOverhang(o.overhang, 0.1)
+    w.slots.append({"o": o, "k": k, "width": width, "h": h, "sill": sill})
     return True
+
+
+def _layout(m, w: Placed, c_door, az) -> list[tuple[str, float, str | None]]:
+    """Spread the wall's openings evenly along it (doors in the middle of the sequence)."""
+    if not w.slots:
+        return []
+    length = math.dist(w.p, w.q)
+    wins = [s for s in w.slots if s["o"].kind != "door"]
+    doors = [s for s in w.slots if s["o"].kind == "door"]
+    mid = len(wins) // 2
+    slots = wins[:mid] + doors + wins[mid:]
+    space = (length - sum(s["width"] for s in slots)) / (len(slots) + 1)
+    ux, uy = (w.q[0] - w.p[0]) / length, (w.q[1] - w.p[1]) / length
+    out = []
+    s0 = space
+    for slot in slots:
+        o, k, width, h, sill = slot["o"], slot["k"], slot["width"], slot["h"], slot["sill"]
+        a = (w.p[0] + ux * s0, w.p[1] + uy * s0)
+        b = (w.p[0] + ux * (s0 + width), w.p[1] + uy * (s0 + width))
+        s0 += width + space
+        z0, z1 = w.za + sill, w.za + sill + h
+        pts = [(a[0], a[1], z1), (a[0], a[1], z0), (b[0], b[1], z0), (b[0], b[1], z1)]
+        ss = OS.SubSurface(openstudio.Point3dVector([openstudio.Point3d(*p) for p in pts]), m)
+        n = ss.outwardNormal()
+        if n.x() * w.normal[0] + n.y() * w.normal[1] < 0:
+            ss.setVertices(openstudio.reverse(ss.vertices()))
+        if not ss.setSurface(w.surface):
+            ss.remove()
+            out.append((o.kind, 0.0, f"{o.kind} {o.h2k_id} ({o.width:.2f}x{o.height:.2f} m)"))
+            continue
+        if o.kind == "door":
+            ss.setSubSurfaceType("Door")
+            rsi = round(1 / o.u, 3)
+            if rsi not in c_door:
+                c_door[rsi] = env.opaque(m, "door", rsi, f"Ext door RSI {rsi:.2f}")
+            ss.setConstruction(c_door[rsi])
+            ss.setName(f"Door {o.h2k_id} {round(az):03d}deg")
+        else:
+            ss.setSubSurfaceType("FixedWindow")
+            ss.setConstruction(env.glazing(m, o.u, o.shgc))
+            ss.setName(f"Window {o.h2k_id}-{k + 1} {round(az):03d}deg U{o.u:.2f}")
+            if o.overhang > 0.05:
+                ss.addOverhang(o.overhang, 0.1)
+        out.append((o.kind, o.width * o.height, None))
+    return out
 
 
 # ---------------------------------------------------------------- metrics for the agent
