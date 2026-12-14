@@ -56,6 +56,7 @@ class Opening:
     level: str = "above"      # above | foundation
     h2k_id: str = ""
     parent: str = ""          # H2K id of the host wall / foundation component (doors' windows -> the wall)
+    header: float = 0.0       # height of the overhang above the window head (m)
 
     @property
     def area(self) -> float:
@@ -215,7 +216,8 @@ def _openings(parent: ET.Element, level: str, spec: BuildingSpec, host: str | No
             continue
         spec.openings.append(Opening("window", _f(m, "width") / 1000, _f(m, "height") / 1000,
                                      int(_f(w, "number", 1)) or 1, 1 / rsi, _f(w, "shgc", 0.5),
-                                     _azimuth(w), _f(m, "overhangWidth"), level, w.get("id", ""), host))
+                                     _azimuth(w), _f(m, "overhangWidth"), level, w.get("id", ""), host,
+                                     _f(m, "headerHeight")))
     for d in comps.findall("Door"):
         m = d.find("Measurements")
         rsi = _f(d, "rValue") or _f(d.find("Construction/Type"), "value", 0.5)

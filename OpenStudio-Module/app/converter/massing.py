@@ -910,6 +910,24 @@ def _fit(w: Placed, o: Opening, k, width, height) -> bool:
     return True
 
 
+MAX_OVERHANG = 1.2  # m; deeper H2K entries are porch roofs/carports or data errors, not window eaves
+
+
+def add_overhang(ss: OS.SubSurface, depth: float, header: float) -> None:
+    """HOT2000 overhang: `depth` projection at `header` m above the window head (usually the roof eave).
+    Skipped when too high/shallow to shade the window (projection factor < 0.1)."""
+    depth = min(depth, MAX_OVERHANG)
+    header = max(header, 0.1)
+    zs = [p.z() for p in ss.vertices()]
+    if depth <= 0.05 or depth / (header + max(zs) - min(zs)) < 0.1:
+        return
+    sh = ss.addOverhang(depth, 0.1)
+    if sh.is_initialized() and header > 0.1:
+        sh = sh.get()
+        sh.setVertices(openstudio.Point3dVector([openstudio.Point3d(p.x(), p.y(), p.z() + header - 0.1)
+                                                 for p in sh.vertices()]))
+
+
 def _layout(m, w: Placed, c_door, az) -> list[tuple[str, float, str | None]]:
     """Spread the wall's openings evenly along it (doors in the middle of the sequence)."""
     if not w.slots:
@@ -949,8 +967,7 @@ def _layout(m, w: Placed, c_door, az) -> list[tuple[str, float, str | None]]:
             ss.setSubSurfaceType("FixedWindow")
             ss.setConstruction(env.glazing(m, o.u, o.shgc))
             ss.setName(f"Window {o.h2k_id}-{k + 1} {round(az):03d}deg U{o.u:.2f}")
-            if o.overhang > 0.05:
-                ss.addOverhang(o.overhang, 0.1)
+            add_overhang(ss, o.overhang, o.header)
         out.append((o.kind, o.width * o.height, None))
     return out
 

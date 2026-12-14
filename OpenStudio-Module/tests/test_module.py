@@ -94,6 +94,23 @@ class ConverterTests(unittest.TestCase):
         self.assertGreater(len(door_walls), 1)
         self.assertAlmostEqual(sum(offsets) / len(offsets), 0.5, delta=0.15)
 
+    def test_overhangs_follow_h2k_header_height(self):
+        from app.converter import massing
+        from app.converter.builder import build_model
+        spec = parse_h2k(SAMPLE)
+        model, _ = build_model(spec, None, massing.box_spec(spec))
+        heights = set()
+        for g in model.getShadingSurfaceGroups():
+            if not g.shadedSubSurface().is_initialized():
+                continue
+            head = max(p.z() for p in g.shadedSubSurface().get().vertices())
+            for s in g.shadingSurfaces():
+                v = s.vertices()
+                depth = min(max(p.x() for p in v) - min(p.x() for p in v), max(p.y() for p in v) - min(p.y() for p in v))
+                self.assertLessEqual(depth, massing.MAX_OVERHANG + 1e-6)
+                heights.add(round(min(p.z() for p in v) - head, 1))
+        self.assertIn(2.5, heights)  # 1A1HD00029: main-floor windows shaded by the eave 2.46 m above
+
 
 @unittest.skipUnless(SAMPLE.exists(), "HOT2000 corpus not available")
 class ToolTests(unittest.TestCase):

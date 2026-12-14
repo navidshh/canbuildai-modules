@@ -349,9 +349,11 @@ class _Builder:
                 # put the opening on the storey wall with the least glazing so far
                 host = min(cands, key=lambda w: sum(g["area"] for k, g in groups.items() if k[0] == str(w.surface.handle())))
             key = (str(host.surface.handle()), o.kind, round(o.u, 3), round(o.shgc, 3))
-            g = groups.setdefault(key, {"wall": host, "kind": o.kind, "u": o.u, "shgc": o.shgc, "area": 0.0, "overhang": 0.0})
+            g = groups.setdefault(key, {"wall": host, "kind": o.kind, "u": o.u, "shgc": o.shgc, "area": 0.0,
+                                        "overhang": 0.0, "header": 0.0})
             g["area"] += o.area
-            g["overhang"] = max(g["overhang"], o.overhang)
+            if o.overhang > g["overhang"]:
+                g["overhang"], g["header"] = o.overhang, o.header
         by_wall: dict[int, list[dict]] = {}
         for g in groups.values():
             by_wall.setdefault(id(g["wall"]), []).append(g)
@@ -413,8 +415,7 @@ class _Builder:
             ss.setSubSurfaceType("FixedWindow")
             ss.setConstruction(env.glazing(m, g["u"], g["shgc"]))
             ss.setName(f"Window {az:03d}deg {wall.surface.nameString()} U{g['u']:.2f}")
-            if g["overhang"] > 0.05:
-                ss.addOverhang(g["overhang"], 0.1)
+            massing.add_overhang(ss, g["overhang"], g["header"])
 
     # ------------------------------------------------------------ schedules, loads, infiltration
     def loads(self):
