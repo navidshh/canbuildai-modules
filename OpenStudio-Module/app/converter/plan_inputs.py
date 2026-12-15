@@ -49,8 +49,9 @@ def _hvac(v, *systems):
 
 FIELDS = [
     _f("province", "site", "Province / territory", "select", options=[[k, v[0]] for k, v in PROVINCES.items()]),
-    _f("city", "site", "Nearest city (weather station)", "text",
-       help="Used to download the closest CWEC2020 weather file; or upload an EPW"),
+    _f("city", "site", "Weather station (HOT2000 climate zone)", "select", options=[],
+       help="The HOT2000 climate-zone station for the house location (see the NRCan HOT2000 Climate Map); the "
+            "nearest CWEC2020 weather file is used. Or upload an EPW."),
     _f("front_faces", "site", "Front of the house faces", "select", options=[[k, k] for k in COMPASS8],
        help="Compass direction the front facade faces (from the site plan / north arrow)"),
     _f("wall_rsi", "envelope", "Above-grade walls (effective)", unit="RSI", lo=0.5, hi=15),
@@ -94,6 +95,19 @@ FIELDS = [
 ]
 BY_KEY = {f["key"]: f for f in FIELDS}
 SECTIONS = {"site": "Location & orientation", "envelope": "Envelope", "hvac": "HVAC & ventilation", "dhw": "Hot water"}
+NEVER_TYPICAL = {"province", "city", "front_faces"}  # location and orientation are never guessed
+CLIMATE_MAP_URL = "https://www.arcgis.com/apps/webappviewer/index.html?id=1b218b42e6cd4c1e866003fce58e7256"
+
+
+def stations(prov: str | None) -> list[list[str]]:
+    """[[name, label]] of the HOT2000 climate-map stations in a province."""
+    from .weather import _index
+    return [[s["name"], s["name"].title()] for s in sorted(_index("hot2000_stations"), key=lambda s: s["name"])
+            if s["prov"] == prov]
+
+
+def _options(f: dict, v: dict) -> list:
+    return stations(v.get("province")) if f["key"] == "city" else f["options"]
 
 
 # ---------------------------------------------------------------- state helpers
@@ -123,7 +137,7 @@ def readiness(state: dict, context: dict) -> dict:
             "sources": sources, "total": len(fields)}
 
 
-def _coerce(f: dict, value):
+def _coerce(f: dict, value, v: dict | None = None):
     if f["kind"] == "number":
         try:
             x = float(value)
@@ -133,6 +147,12 @@ def _coerce(f: dict, value):
             raise ValueError(f"{f['label']}: {x:g} is outside {f['min']:g}-{f['max']:g} {f['unit']}".rstrip())
         return x
     value = str(value).strip()
+    if f["key"] == "city":
+        if not (v or {}).get("province"):
+            raise ValueError("Select the province before the weather station")
+        if value not in [o[0] for o in stations(v["province"])]:
+            raise ValueError(f"{f['label']}: '{value}' is not a HOT2000 station in {v['province']}")
+        return value
     if f["kind"] == "select" and value not in [o[0] for o in f["options"]]:
         raise ValueError(f"{f['label']}: '{value}' is not one of {[o[0] for o in f['options']]}")
     if f["kind"] == "text" and len(value) > 80:
@@ -147,7 +167,8 @@ def update(state: dict, values: dict | None = None, confirm: list | None = None,
     context = context or {}
     vals = {k: dict(d) for k, d in (state.get("values") or {}).items()}
     errors = []
-    for k, raw in (values or {}).items():
+    # province first: the weather station is validated against it
+    for k, raw in sorted((values or {}).items(), key=lambda kv: kv[0] != "province"):
         f = BY_KEY.get(k)
         if f is None:
             errors.append(f"unknown input '{k}'")
@@ -156,9 +177,13 @@ def update(state: dict, values: dict | None = None, confirm: list | None = None,
             vals.pop(k, None)
             continue
         try:
-            vals[k] = {"value": _coerce(f, raw), "source": "user", "confirmed": True}
+            vals[k] = {"value": _coerce(f, raw, plain({"values": vals})), "source": "user", "confirmed": True}
         except ValueError as e:
             errors.append(str(e))
+    city = (vals.get("city") or {}).get("value")
+    prov = (vals.get("province") or {}).get("value")
+    if city and city not in [o[0] for o in stations(prov)]:
+        vals.pop("city")  # the province changed: pick a station there
     for k in confirm or []:
         if k in vals:
             vals[k]["confirmed"] = True
@@ -169,12 +194,12 @@ def update(state: dict, values: dict | None = None, confirm: list | None = None,
             changed = False
             for f in applicable({"values": vals}, context):
                 if (typical in ("all", f["section"])) and vals.get(f["key"], {}).get("value") in (None, "") \
-                        and f["key"] in tv:
+                        and f["key"] in tv and f["key"] not in NEVER_TYPICAL:
                     vals[f["key"]] = {"value": tv[f["key"]], "source": "typical", "confirmed": True}
                     changed = True
             if not changed:
                 break
-    return {"values": vals}, errors
+    return {**state, "values": vals}, errors
 
 
 def typical_values(v: dict, context: dict) -> dict:
@@ -215,6 +240,7 @@ def typical_values(v: dict, context: dict) -> dict:
 def catalogue(state: dict, context: dict) -> dict:
     """Fields for the dashboard forms: definition + current value/source, grouped by section."""
     vals = state.get("values") or {}
+    v = plain(state)
     keys = {f["key"] for f in applicable(state, context)}
     sections = {s: {"title": t, "fields": []} for s, t in SECTIONS.items()}
     for f in FIELDS:
@@ -222,10 +248,12 @@ def catalogue(state: dict, context: dict) -> dict:
             continue
         d = vals.get(f["key"]) or {}
         sections[f["section"]]["fields"].append(
-            {k: f[k] for k in ("key", "label", "kind", "unit", "options", "min", "max", "help")}
-            | {"value": d.get("value"), "source": d.get("source"), "confirmed": bool(d.get("confirmed")),
-               "evidence": d.get("evidence")})
-    return {"sections": sections, **readiness(state, context)}
+            {k: f[k] for k in ("key", "label", "kind", "unit", "min", "max", "help")}
+            | {"options": _options(f, v), "value": d.get("value"), "source": d.get("source"),
+               "confirmed": bool(d.get("confirmed")), "evidence": d.get("evidence"),
+               "never_typical": f["key"] in NEVER_TYPICAL})
+    return {"sections": sections, "climate_map_url": CLIMATE_MAP_URL, "plan_city": state.get("plan_city") or "",
+            **readiness(state, context)}
 
 
 def from_plan(plan: dict) -> dict:
@@ -235,20 +263,25 @@ def from_plan(plan: dict) -> dict:
     hints = dict(plan.get("hints") or {})
     if proj.get("province") in PROVINCES:
         hints.setdefault("province", {"value": proj["province"], "evidence": proj.get("province_evidence", "")})
-    if proj.get("city"):
-        hints.setdefault("city", {"value": proj["city"], "evidence": proj.get("city_evidence", "")})
+    plan_city = proj.get("city") or (hints.pop("city", None) or {}).get("value")
+    hints.pop("city", None)
+    if plan_city and proj.get("province") in PROVINCES:
+        from .weather import hot2000_station
+        st, _ = hot2000_station(PROVINCES[proj["province"]][1], str(plan_city))
+        if st:
+            hints["city"] = {"value": st["name"], "evidence": f"plan: {plan_city}"}
     if proj.get("front_faces") in COMPASS8:
         hints.setdefault("front_faces", {"value": proj["front_faces"], "evidence": proj.get("north_evidence", "north arrow")})
-    for k, h in hints.items():
+    for k, h in sorted(hints.items(), key=lambda kv: kv[0] != "province"):
         f = BY_KEY.get(k)
         if f is None or not isinstance(h, dict):
             continue
         try:
-            vals[k] = {"value": _coerce(f, h.get("value")), "source": "plan", "confirmed": False,
-                       "evidence": str(h.get("evidence") or "")[:200]}
+            vals[k] = {"value": _coerce(f, h.get("value"), plain({"values": vals})), "source": "plan",
+                       "confirmed": False, "evidence": str(h.get("evidence") or "")[:200]}
         except ValueError:
             continue
-    return {"values": vals}
+    return {"values": vals, "plan_city": str(plan_city or "")}
 
 
 # ---------------------------------------------------------------- plan + inputs -> BuildingSpec

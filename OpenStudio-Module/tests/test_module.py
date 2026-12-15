@@ -307,6 +307,23 @@ if __name__ == "__main__":
 class PlanTests(unittest.TestCase):
     """Architectural plan (PDF) projects: geometry from the (scripted) plan reader, inputs completed by the user."""
 
+    def test_location_is_asked_never_guessed(self):
+        from app.converter import plan_inputs as P
+        plan = json.loads((Path(__file__).with_name("data") / "sample_plan.json").read_text())
+        plan["project"] = {"house_type": "Single detached"}  # drawings without address or north arrow
+        ctx = P.context(plan)
+        st, err = P.update(P.from_plan(plan), typical="all", context=ctx)
+        self.assertEqual(err, [])
+        self.assertTrue({"province", "city", "front_faces"} <= set(P.readiness(st, ctx)["missing"]))
+        st, err = P.update(st, values={"province": "QC", "city": "OTTAWA INTL"}, context=ctx)
+        self.assertTrue(err)  # not a station in Quebec
+        st, err = P.update(st, values={"province": "QC", "city": "BEAUCEVILLE", "front_faces": "S"}, context=ctx)
+        self.assertEqual(err, [])
+        self.assertEqual(P.readiness(st, ctx)["missing"], [])
+        st, _ = P.update(st, confirm=P.readiness(st, ctx)["unconfirmed"], context=ctx)
+        self.assertTrue(P.readiness(st, ctx)["ready"])
+        self.assertEqual(P.build_spec(plan, P.plain(st)).weather_location, "BEAUCEVILLE")
+
     def test_plan_upload_inputs_gate_simulation(self):
         from unittest.mock import patch
         from fastapi.testclient import TestClient
