@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import difflib
 import io
+import json
+import math
 import re
 import unicodedata
 import urllib.request
@@ -56,7 +58,7 @@ def search_stations(province_folder: str, query: str, limit: int = 5) -> list[tu
     for name in list_stations(province_folder):
         city = _station_city(name)
         score = difflib.SequenceMatcher(None, q, city).ratio()
-        if city.startswith(q) or q.split(" ")[0] == city.split(" ")[0]:
+        if city.startswith(q) or (len(q.split(" ")[0]) > 3 and q.split(" ")[0] == city.split(" ")[0]):
             score = max(score, 0.9)
         scored.append((name, round(score, 3)))
     return sorted(scored, key=lambda t: -t[1])[:limit]
@@ -83,10 +85,75 @@ def _files_in(folder: Path, station: str) -> WeatherFiles:
     return WeatherFiles(station, epw, next(folder.glob("*.ddy"), None), next(folder.glob("*.stat"), None))
 
 
+_DATA = Path(__file__).with_name("data")
+_INDEX: dict[str, list[dict]] = {}
+
+
+def _index(name: str) -> list[dict]:
+    if name not in _INDEX:
+        _INDEX[name] = json.loads((_DATA / f"{name}.json").read_text(encoding="utf-8"))
+    return _INDEX[name]
+
+
+def _km(a: dict, b: dict) -> float:
+    p1, p2 = math.radians(a["lat"]), math.radians(b["lat"])
+    dl = math.radians(b["lon"] - a["lon"])
+    c = math.sin(p1) * math.sin(p2) + math.cos(p1) * math.cos(p2) * math.cos(dl)
+    return 6371.0 * math.acos(max(-1.0, min(1.0, c)))
+
+
+def _tokens(s: str) -> list[str]:
+    alias = {"saint": "st", "sainte": "ste", "mount": "mt", "fort": "ft", "international": "intl"}
+    return [alias.get(t, t) for t in _norm(s).split()]
+
+
+def hot2000_station(province_folder: str, location: str) -> tuple[dict | None, str]:
+    """HOT2000 climate-map station (one per HOT2000 climate zone) for an H2K weather location.
+    Returns (station, how): exact name match, else the best name match in the province (older Wth110 libraries
+    use e.g. 'TORONTO' or 'SAINT JOHN'S' where the map has 'TORONTO INTL' / 'ST-JOHN'S INTL')."""
+    prov = (province_folder or "")[:2]
+    q = _tokens(location or "")
+    if not q:
+        return None, ""
+    cands = [s for s in _index("hot2000_stations") if not prov or s["prov"] == prov]
+    for s in cands:
+        if _tokens(s["name"]) == q:
+            return s, "exact"
+    best, score = None, 0.0
+    for s in cands:
+        n = _tokens(s["name"])
+        r = difflib.SequenceMatcher(None, " ".join(q), " ".join(n)).ratio()
+        if set(q) <= set(n):
+            r = max(r, 0.9)
+        elif n[0] == q[0] and len(q[0]) > 3:
+            r = max(r, 0.85)
+        r += 0.01 * ("intl" in n)  # several stations for one city: the airport one (older libraries' default)
+        if r > score:
+            best, score = s, r
+    return (best, f"name match {score:.2f}") if score >= 0.75 else (None, "")
+
+
+def nearest_cwec(station: dict) -> tuple[dict, float]:
+    """Closest CWEC2020 EPW location to a point {lat, lon}; returns (cwec entry, distance km)."""
+    best = min(_index("cwec2020_stations"), key=lambda c: _km(station, c))
+    return best, _km(station, best)
+
+
 def resolve_for_spec(province_folder: str, location: str) -> tuple[WeatherFiles | None, str]:
-    """Best CWEC2020 station for an H2K weather location. Returns (files, message)."""
+    """CWEC2020 weather for an H2K weather location: the HOT2000 climate-map station's coordinates -> nearest
+    CWEC2020 EPW; locations not on the map fall back to matching CWEC2020 file names. Returns (files, message)."""
     if not province_folder or not location:
         return None, "H2K file has no weather region/location"
+    st, how = hot2000_station(province_folder, location)
+    if st is not None:
+        cw, km = nearest_cwec(st)
+        try:
+            files = download_station(cw["folder"], cw["zip"])
+        except OSError as exc:
+            return None, f"Weather download failed ({exc})"
+        hdd = f", HDD {cw['hdd']} vs HOT2000 {st['hdd']:.0f}" if cw.get("hdd") else ""
+        return files, (f"Weather station {files.station}: nearest CWEC2020 file ({km:.0f} km) to HOT2000 station "
+                       f"{st['name']}, {st['prov']} ({how} for '{location}'){hdd}")
     try:
         matches = search_stations(province_folder, location, 3)
     except OSError as exc:

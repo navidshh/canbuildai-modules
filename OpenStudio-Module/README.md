@@ -40,7 +40,7 @@ The model is built straight away so the 3D view can be reviewed. The envelope, H
 
 | Path | Purpose |
 |---|---|
-| `app/converter/` | `h2k_parser` (H2K → spec), `weather` (CWEC2020 lookup/download), `geometry_brief` + `geometry_agent` (LLM designs the footprint/massing from the H2K data), `massing` (footprint polygons, wings, garage, party walls, rule-based fallback), `builder` (spec → OSM), `pipeline` (`create_from_h2k`, `start_from_plan`), `plan_reader` (PDF plan → geometry/openings with a vision LLM), `plan_inputs` (user-entered envelope/HVAC/DHW inputs, typical values, readiness) |
+| `app/converter/` | `h2k_parser` (H2K → spec), `weather` (CWEC2020 lookup/download: the H2K weather location is matched to its station on the NRCan HOT2000 Climate Map, `data/hot2000_stations.json`, and the nearest CWEC2020 EPW by distance is used, `data/cwec2020_stations.json`; both rebuilt by `scripts/build_weather_index.py`), `geometry_brief` + `geometry_agent` (LLM designs the footprint/massing from the H2K data), `massing` (footprint polygons, wings, garage, party walls, rule-based fallback), `builder` (spec → OSM), `pipeline` (`create_from_h2k`, `start_from_plan`), `plan_reader` (PDF plan → geometry/openings with a vision LLM), `plan_inputs` (user-entered envelope/HVAC/DHW inputs, typical values, readiness) |
 | `app/osm_tools/` | `tools` (tool registry), `schedules`, `envelope`, `hvac` (6 templates), `simulate` (EnergyPlus, hourly/monthly meters, results), `report` (dashboard JSON, hourly CSV, printable HTML report), `project_store` (versions, owners) |
 | `app/mcp_server.py` | FastMCP server: per-project bound (for the agent), unbound (HTTP/stdio) |
 | `app/agent/` | `bedrock_agent` (Converse tool loop), `router` (tiers), `prompts` |

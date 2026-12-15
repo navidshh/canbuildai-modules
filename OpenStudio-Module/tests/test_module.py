@@ -65,6 +65,19 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaises(H2KParseError):
             parse_h2k(b"not xml")
 
+    def test_weather_from_hot2000_climate_map(self):
+        from app.converter import weather as wx
+        for prov, loc, station, epw in (("QC_Quebec", "BEAUCEVILLE", "BEAUCEVILLE", "Beauceville"),
+                                        ("ON_Ontario", "TORONTO", "TORONTO INTL", "Toronto-Pearson"),
+                                        ("QC_Quebec", "MONTREAL MIRABEL", "MONTRÉAL MIRABEL  INTL", "Mirabel"),
+                                        ("NL_Newfoundland_and_Labrador", "SAINT JOHN'S", "ST-JOHN'S INTL", "St.Johns")):
+            with self.subTest(loc):
+                st, _ = wx.hot2000_station(prov, loc)
+                self.assertEqual(st["name"], station)
+                cw, km = wx.nearest_cwec(st)
+                self.assertIn(epw, cw["zip"])
+                self.assertLess(km, 25)
+
     def test_corpus_sample_builds_and_translates(self):
         for f in sorted(CORPUS.glob("*.h2k"))[::120]:
             with self.subTest(f.name):
